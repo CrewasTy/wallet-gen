@@ -6,8 +6,8 @@ import {
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
 import { endOrders, ownJobs, spread } from "./jobs";
 import {
-  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, cardOf, friends, live, merge, myCard, newState, prune, queue, serialize, setLocker,
-  setLook, setPhone, setPrivacy, upgrade,
+  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, bellFor, cardOf, friends, live, merge, myCard, newState, prune, queue, serialize,
+  setBell, setLocker, setLook, setPhone, setPrivacy, upgrade,
 } from "./state";
 import type { Price } from "./wallet";
 
@@ -32,6 +32,8 @@ export interface ServerView {
   vault: { size: number; sample: string };
   inbox: { count: number; size: number };
   phone: { hash: string; listed: boolean } | null;
+  /** Bildirim adresi kayıtlı cihaz sayısı. */
+  devices: number;
 }
 
 export type Verify = (price: Price, hash: string, text: string, sig: string) => Promise<boolean | null>;
@@ -181,6 +183,20 @@ export class Client {
     return (await this.signed("GET", "/api/me")).json() as Promise<ServerView>;
   }
 
+  /** Bu cihazın bildirim adresini sunucuya yazar ya da siler. Son cihaz da kapanınca arkadaşlardaki zil kalkar. */
+  async setAlerts(address: string, on: boolean) {
+    const res = await this.signed("PUT", "/api/push", utf8(JSON.stringify({ address, on })));
+    const { devices } = (await res.json()) as { devices: number };
+    if (devices > 0 !== (this.state.bell.v !== "")) await this.mutate((s) => setBell(s, devices > 0));
+  }
+
+  /** `address`: bildirim bu cihazda açıksa adresi. Hiçbir cihaz kalmamışsa arkadaşlardaki zil de kalkar. */
+  async renewAlerts(address?: string) {
+    if (!this.state.bell.v) return;
+    if (address) await this.setAlerts(address, true);
+    else if (!(await this.serverView()).devices) await this.mutate((s) => setBell(s, false));
+  }
+
   setPrivacy(patch: Partial<Omit<Privacy, "u">>) {
     return this.mutate((s) => setPrivacy(s, patch));
   }
@@ -226,14 +242,14 @@ export class Client {
     return this.mutate(() => {});
   }
 
-  /** Posta kutusunu boşaltır. Zarflar ancak kasa kaydedildikten sonra sunucudan silinir. */
-  async sync(): Promise<void> {
+  /** Posta kutusunu boşaltır. Zarflar ancak kasa kaydedildikten sonra sunucudan silinir. `here` değilse bekleyen bildirim iptal olmaz. */
+  async sync(here = true): Promise<void> {
     if (this.closed) return;
     try {
       await this.exclusive(async () => {
         if (!this.registered) await this.persist();
         for (let more = true; more; ) {
-          const box = await this.signed("GET", "/api/inbox");
+          const box = await this.signed("GET", "/api/inbox", undefined, here ? {} : { "x-away": "1" });
           const { version, items, more: rest } = (await box.json()) as {
             version: number; items: { id: number; d: string }[]; more: boolean;
           };
@@ -299,7 +315,14 @@ export class Client {
       for (const [oid, item] of batch) {
         const card = cardOf(this.state, item.card.sign) ?? item.card;
         try {
-          await this.request("POST", `/api/send/${card.mb}`, seal(this.keys, card, await this.boxKeyOf(card), item.msg), { "x-token": card.token });
+          const envelope = seal(this.keys, card, await this.boxKeyOf(card), item.msg);
+          const drop = (token: string) => this.request("POST", `/api/send/${card.mb}`, envelope, { "x-token": token });
+          const bell = bellFor(this.state, item);
+          await drop(bell ?? card.token).catch((e) => {
+            // Zili değişmiş ya da kapatmışsa sessizce bırakılır.
+            if (bell && e instanceof ApiError && e.status === 403) return drop(card.token);
+            throw e;
+          });
           done.add(oid);
         } catch (e) {
           if (!(e instanceof ApiError)) this.onStatus(false);
@@ -392,10 +415,11 @@ export class Client {
   }
 
   private async persist() {
-    if (this.registered !== this.state.token.v) {
-      const token = this.state.token.v;
-      await this.signed("PUT", "/api/mailbox", utf8(JSON.stringify({ tokenHash: b64(sha256(utf8(token))), key: b64(this.keys.box.publicKey) })));
-      this.registered = token;
+    const hash = (token: string) => b64(sha256(utf8(token)));
+    const [token, bell] = [this.state.token.v, this.state.bell.v];
+    if (this.registered !== `${token}.${bell}`) {
+      await this.signed("PUT", "/api/mailbox", utf8(JSON.stringify({ tokenHash: hash(token), bellHash: bell ? hash(bell) : null, key: b64(this.keys.box.publicKey) })));
+      this.registered = `${token}.${bell}`;
     }
     // Numarayla bulunma açıksa davet kartı rehberde durur, kapalıysa sunucudan silinir.
     const list = this.state.privacy.findable ? this.state.token.v : "-";

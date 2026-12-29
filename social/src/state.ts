@@ -39,6 +39,8 @@ export interface Contact extends Rec, Card {
   nameTs: number;
   /** Yalnızca karşı taraf numarasını arkadaşlarına açtıysa. */
   phone?: string;
+  /** Bildirim açtıysa zilinin anahtarı: kişisel bir şey gönderirken teslim anahtarı yerine kullanılır. */
+  bell?: string;
   verified?: boolean;
 }
 export interface Circle extends Rec {
@@ -127,6 +129,8 @@ export interface State {
   me: { u: number; name: string; phone: string };
   privacy: Privacy;
   token: { u: number; v: string };
+  /** Bildirim açıkken arkadaşlara verilen zil anahtarı. `asked`: önerimiz yanıtlandı, bir daha sorulmaz. */
+  bell: { u: number; v: string; asked?: true };
   contacts: Record<string, Contact>;
   circles: Record<string, Circle>;
   posts: Record<string, Post>;
@@ -159,7 +163,7 @@ export interface State {
   steps: Record<string, Step>;
 }
 
-const SINGLES = ["me", "privacy", "locker", "token", "look"] as const;
+const SINGLES = ["me", "privacy", "locker", "token", "bell", "look"] as const;
 const MAPS = [
   "contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "blocked", "reports", "prefs", "jobs", "orders", "steps", "outbox",
 ] as const;
@@ -169,6 +173,7 @@ export const newState = (name: string, phone = "", now = Date.now()): State => (
   me: { u: now, name, phone },
   privacy: { ...DEFAULT_PRIVACY },
   token: { u: now, v: b64(random(16)) },
+  bell: { u: now, v: "" },
   contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {}, groups: {}, joins: {}, peers: {}, paid: {},
   blocked: {}, reports: {}, prefs: {}, jobs: {}, orders: {}, steps: {},
   locker: { u: now, seed: "" },
@@ -281,8 +286,24 @@ export const setLocker = (s: State, seed: string) => void (s.locker = { u: tick(
 export const friends = (s: State) => live(s.contacts).filter(([, c]) => c.status === "active");
 
 /** Arkadaşlara gösterilen bilgiler. Numara yalnızca izin verildiyse eklenir. */
-const profile = (s: State) => ({ name: s.me.name, phone: s.privacy.showPhone ? s.me.phone : "" });
+const profile = (s: State) => ({ name: s.me.name, phone: s.privacy.showPhone ? s.me.phone : "", bell: s.bell.v });
 const sharedPhone = (v: unknown) => (typeof v === "string" && /^\+[1-9]\d{7,14}$/.test(v) ? v : undefined);
+const sharedBell = (v: unknown) => (isToken(v) ? v : undefined);
+
+/** Bildirimleri açar ya da kapatır; zil anahtarı yalnızca arkadaşlara gider. */
+export function setBell(s: State, on: boolean) {
+  s.bell = { u: tick(), v: on ? b64(random(16)) : "", asked: true };
+  broadcast(s, "profile", profile(s));
+}
+export const skipBell = (s: State) => void (s.bell = { ...s.bell, u: tick(), asked: true });
+
+/** Zili çalacak kadar kişisel bir şeyse alıcının zil anahtarı: mesaj, yanıt, davet, iş. Paylaşım ve beğeni çalmaz. */
+export function bellFor(s: State, { card, msg }: OutItem): string | undefined {
+  const c = get(s.contacts, card.sign);
+  if (c?.status !== "active") return;
+  const post = msg.t === "reply" ? get(s.posts, (msg.b as { post: string }).post) : undefined;
+  return ["dm", "ginvite", "jask", "jstep"].includes(msg.t) || (post && (!post.group || post.from === card.sign)) ? c.bell : undefined;
+}
 
 export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
@@ -323,7 +344,8 @@ export function accept(s: State, k: Keys, id: string) {
 export const rotateToken = (s: State) => rotate(s);
 function rotate(s: State, except?: string) {
   s.token = { u: tick(), v: b64(random(16)) };
-  for (const [, c] of live(s.contacts)) if (c.status !== "incoming") queue(s, c, "token", { token: s.token.v });
+  if (s.bell.v) s.bell = { ...s.bell, u: tick(), v: b64(random(16)) };
+  for (const [, c] of live(s.contacts)) if (c.status !== "incoming") queue(s, c, "token", { token: s.token.v, ...(c.status === "active" && { bell: s.bell.v }) });
   // Çıkarılan kişiyle iş sürüyorsa o iş için ulaşabilsin.
   const busy = live(s.orders).some(([, o]) => o.peer === except);
   for (const id of peersOf(s).keys()) if ((id !== except || busy) && !get(s.contacts, id)) queue(s, cardOf(s, id)!, "token", { token: s.token.v });
@@ -574,14 +596,14 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   if (m.t === "accept") {
     if (c.status !== "pending" || b.re !== c.reqId || !isToken(b.token)) return;
     put({
-      phone: sharedPhone(b.phone), status: "active", name: clean(b.name, MAX_NAME) || "İsimsiz",
+      phone: sharedPhone(b.phone), bell: sharedBell(b.bell), status: "active", name: clean(b.name, MAX_NAME) || "İsimsiz",
       token: b.token, epoch: m.ts, tokenTs: m.ts, nameTs: m.ts,
     });
-    if (s.privacy.showPhone) queue(s, s.contacts[from]!, "profile", profile(s));
+    if (s.privacy.showPhone || s.bell.v) queue(s, s.contacts[from]!, "profile", profile(s));
     return;
   }
   if (m.t === "token") {
-    if (isToken(b.token) && m.ts > c.tokenTs) put({ token: b.token, tokenTs: m.ts });
+    if (isToken(b.token) && m.ts > c.tokenTs) put({ token: b.token, tokenTs: m.ts, bell: sharedBell(b.bell) });
     return;
   }
 
@@ -594,7 +616,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   switch (m.t) {
     case "profile": {
       const name = clean(b.name, MAX_NAME);
-      if (name && m.ts > c.nameTs) put({ name, phone: sharedPhone(b.phone), nameTs: m.ts });
+      if (name && m.ts > c.nameTs) put({ name, phone: sharedPhone(b.phone), bell: sharedBell(b.bell), nameTs: m.ts });
       return;
     }
     case "post": {

@@ -5,10 +5,16 @@ export interface Config {
   nets: string[];
   /** Gerçek kripto parayla grup ücreti alınabilsin mi. */
   cryptoFees: boolean;
-  /** Sunucuyu işleten; bildirim sayfasında görünür. */
+  /** Bildirim aboneliğinin açık anahtarı. Boşsa sunucu bildirim göndermez. */
+  push: string;
+  /** Sunucuyu işleten; gizlilik bildiriminde görünür. */
   operator: string;
   contact: string;
 }
+
+/** İletişim bilgisinin adresi: site ya da e-posta. Başka bir şey yazılmışsa boş döner. */
+export const contactUrl = (text: string) =>
+  /^https:\/\/[^\s<>]+$/.test(text) ? text : /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(text) ? `mailto:${text}` : "";
 
 const seen = new Map<string, Promise<Config>>();
 export function serverConfig(origin = ""): Promise<Config> {

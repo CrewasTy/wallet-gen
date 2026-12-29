@@ -43,7 +43,7 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       return box ? ok({
         day: Math.floor(Date.now() / 86_400_000), vault: { size: box.vault!.length, sample: b64(box.vault!.slice(0, 48)) },
         inbox: { count: box.inbox.length, size: box.inbox.reduce((n, e) => n + unb64(e.d).length, 0) },
-        phone: mine ? { hash: b64(sha256(utf8(mine[0]))), listed: !!mine[1].card } : null,
+        phone: mine ? { hash: b64(sha256(utf8(mine[0]))), listed: !!mine[1].card } : null, devices: 0,
       } satisfies ServerView) : fail(404, "Hesap bulunamadı.");
     }
     case "GET /api/vault":
@@ -117,7 +117,7 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       lockers.delete(mb);
       return ok();
     case "GET /api/config":
-      return ok({ sms: true, nets: DEMO_NETS, cryptoFees: false, operator: "Perde önizlemesi", contact: "" } satisfies Config);
+      return ok({ sms: true, nets: DEMO_NETS, cryptoFees: false, push: "", operator: "Perde önizlemesi", contact: "" } satisfies Config);
     case "POST /api/net/:id": {
       const { method, params } = JSON.parse(text());
       const result = await demoNode(id, method, params);

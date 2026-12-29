@@ -4,6 +4,7 @@ import type { Client } from "../client";
 import { waitingOrders } from "../jobs";
 import * as S from "../state";
 import { WalletNet } from "../wallet";
+import { clearAlerts, renewAlerts } from "./alerts";
 import { Chat, Chats } from "./chats";
 import { Feed } from "./feed";
 import { Gate } from "./gate";
@@ -18,7 +19,9 @@ import { WalletView } from "./wallet-view";
 
 const POLL = 4000;
 /** Sekme arkadayken; başlıktaki sayı güncel kalsın yeter. */
-const POLL_HIDDEN = 60_000;
+const POLL_AWAY = 60_000;
+/** Bu kadar süre dokunulmazsa başında kimse yok sayılır. */
+const AWAY = 3 * 60_000;
 const PAYMENT_POLL = 15_000;
 const net = new WalletNet();
 
@@ -42,11 +45,14 @@ function App({ initial = null }: { initial?: Client | null }) {
   // Pencere odağı kaybedince ya da uygulama arka plana geçince perde iner.
   useEffect(() => {
     const update = () => setCovered(document.hidden || !document.hasFocus());
+    const lift = () => setCovered(false);
     const events = ["blur", "focus"] as const;
     events.forEach((e) => addEventListener(e, update));
+    addEventListener("pointerdown", lift);
     document.addEventListener("visibilitychange", update);
     return () => {
       events.forEach((e) => removeEventListener(e, update));
+      removeEventListener("pointerdown", lift);
       document.removeEventListener("visibilitychange", update);
     };
   }, []);
@@ -95,6 +101,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     let synced = 0;
     let stop = false;
     let busy = false;
+    let left = false;
     let timer: ReturnType<typeof setTimeout>;
     /** Süre dolduysa kilitler; dönüşte ilk dokunuş süreyi yenileyemesin diye her olayda bakılır. */
     const idle = () => {
@@ -106,10 +113,12 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       if (busy || idle()) return;
       busy = true;
       clearTimeout(timer);
-      if (!document.hidden || Date.now() - synced > POLL_HIDDEN) {
+      // Başında kimse yokken seyrek bakılır; bildirim ancak o zaman gelir.
+      const here = !document.hidden && !left && Date.now() - last < AWAY;
+      if (here || Date.now() - synced > POLL_AWAY) {
         synced = Date.now();
-        await c.sync().catch(() => {});
-        if (document.hasFocus()) await c.active().catch(() => {});
+        await c.sync(here).catch(() => {});
+        if (here) await c.active().catch(() => {});
         if (Date.now() - paid > PAYMENT_POLL) {
           paid = Date.now();
           await c.checkPayments((p, h, t, sig) => net.verify(p, h, t, sig)).catch(() => {});
@@ -121,15 +130,30 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     };
     void loop();
     // Uygulamaya dönünce ya da bağlantı gelince sıradaki turu beklemeden bakılır.
-    const wake = () => void (document.hidden || loop());
-    const touch = () => void (idle() || (last = Date.now()));
+    const wake = () => {
+      if (document.hidden || idle()) return;
+      left = false;
+      last = Date.now();
+      void loop();
+      void clearAlerts().catch(() => {});
+    };
+    const leave = () => void (left = true);
+    const touch = () => {
+      if (left || Date.now() - last > AWAY) wake();
+      else if (!idle()) last = Date.now();
+    };
+    const move = () => void (left || touch());
+    void renewAlerts(c).catch(() => {});
+    void clearAlerts().catch(() => {});
     const pop = (e: PopStateEvent) => show(places.current.get(e.state?.n ?? 0) ?? ["feed"]);
     const hash = () => {
       if (link.take()) go(link.target()!);
     };
     const events = ["pointerdown", "keydown", "scroll"] as const;
     events.forEach((e) => addEventListener(e, touch, { passive: true }));
-    addEventListener("focus", idle);
+    addEventListener("pointermove", move, { passive: true });
+    addEventListener("focus", wake);
+    addEventListener("blur", leave);
     document.addEventListener("visibilitychange", wake);
     addEventListener("online", wake);
     addEventListener("hashchange", hash);
@@ -138,7 +162,9 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       stop = true;
       clearTimeout(timer);
       events.forEach((e) => removeEventListener(e, touch));
-      removeEventListener("focus", idle);
+      removeEventListener("pointermove", move);
+      removeEventListener("focus", wake);
+      removeEventListener("blur", leave);
       document.removeEventListener("visibilitychange", wake);
       removeEventListener("online", wake);
       removeEventListener("hashchange", hash);

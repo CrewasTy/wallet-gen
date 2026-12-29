@@ -4,6 +4,7 @@ import { Client, type Ticket } from "../client";
 import { createPhrase, deviceBox, isPhrase, lockWithPassword, normalizePhrase, openDevice, unlockWithPassword } from "../crypto";
 import { MAX_NAME } from "../state";
 import { hasWallet, removeWallet, storeWallet } from "../wallet";
+import { dropAlerts } from "./alerts";
 import { link } from "./link";
 import { applyTheme, forgetTheme } from "./look";
 import { Notice, useConfig } from "./notice";
@@ -17,6 +18,7 @@ export const wipeDevice = () => {
   localStorage.removeItem(STORE);
   removeWallet();
   forgetTheme();
+  void dropAlerts().catch(() => {});
 };
 export const walletWarning = () =>
   hasWallet() ? " Bu cihazdaki cüzdan da silinir: cüzdan kelimelerini saklamadıysan içindeki para kalıcı olarak kaybolur." : "";

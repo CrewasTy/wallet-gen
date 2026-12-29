@@ -1,6 +1,6 @@
 // Kurallar ve gizlilik bildirimi. Sunucuyu işletenin adı ve iletişimi OPERATOR_NAME ile OPERATOR_CONTACT'tan gelir.
 import { useEffect, useState } from "preact/hooks";
-import { type Config, serverConfig } from "../config";
+import { type Config, contactUrl, serverConfig } from "../config";
 
 export function useConfig(): Config | undefined {
   const [config, set] = useState<Config>();
@@ -10,7 +10,7 @@ export function useConfig(): Config | undefined {
 
 /** İletişim bilgisi adres ya da e-posta olabilir; ikisi de tıklanır. */
 function Contact({ text }: { text: string }) {
-  const href = /^https:\/\/\S+$/.test(text) ? text : /^[^\s@]+@[^\s@]+$/.test(text) ? `mailto:${text}` : undefined;
+  const href = contactUrl(text);
   return href ? <a href={href} target="_blank" rel="noopener noreferrer">{text}</a> : <>{text}</>;
 }
 
@@ -33,11 +33,11 @@ export function Notice() {
         {item("Sunucuyu kim işletiyor", conf?.operator || conf?.contact
           ? <>{conf.operator || "Adı yazılmamış"}{conf.contact && <>. İletişim: <Contact text={conf.contact} /></>}</>
           : "Bu sunucuyu işleten, adını ve iletişim bilgisini henüz yazmamış.")}
-        {item("Ne tutulur", "Rastgele bir posta kutusu adresi, şifreli hesap kasan, sana gelip henüz alınmamış kapalı zarflar, şifreli fotoğraflar ve hesabına son girdiğin gün. Telefonla girdiysen numaranın kendisi değil özeti ve parolanla kilitli bir yedek.")}
+        {item("Ne tutulur", "Rastgele bir posta kutusu adresi, şifreli hesap kasan, sana gelip henüz alınmamış kapalı zarflar, şifreli fotoğraflar ve hesabına son girdiğin gün. Telefonla girdiysen numaranın kendisi değil özeti ve parolanla kilitli bir yedek. Bildirimleri açtıysan cihazının bildirim adresi.")}
         {item("Ne tutulmaz", "Adın, arkadaşların, grupların, işlerin ve yazdıkların okunur hâlde sunucuya hiç gelmez. IP adresin kaydedilmez. Çerez, reklam ve izleyici yoktur.")}
         {item("Neden", "Yalnızca uygulamanın çalışması için: giriş yapman, mesajların ulaşması, cihazların arasında eşitleme.")}
         {item("Ne kadar", "Zarflar sen alınca, en geç 30 günde silinir. Fotoğraflar seçtiğin sürede silinir. Hesabın sen silene ya da bir yıl hiç girmeyene kadar durur; cüzdanla giriş kaydı iki yıl kullanılmazsa silinir. Sunucu yedekleniyorsa silinenler yedekte en çok 7 gün daha durur.")}
-        {item("Kimler görebilir", "Kod gönderilirken SMS şirketi numaranı görür. Sunucuyu barındıran şirket şifreli veriyi ve bağlantı trafiğini görebilir. Cüzdan kullanırsan bakiyen sorulurken adresin blok zinciri düğümüne gider, IP adresin gitmez.")}
+        {item("Kimler görebilir", "Kod gönderilirken SMS şirketi numaranı görür. Sunucuyu barındıran şirket şifreli veriyi ve bağlantı trafiğini görebilir. Bildirimleri açarsan onları taşıyan şirket (Google, Apple, Mozilla ya da Microsoft) Perde'den bildirim aldığını görür, içeriğini görmez. Cüzdan kullanırsan bakiyen sorulurken adresin blok zinciri düğümüne gider, IP adresin gitmez.")}
         {item("Hakların", "Sunucudaki kaydını Gizlilik raporu sayfasında görürsün. Hesap sayfasından verilerini indirebilir, hesabını silebilirsin. Sorunun ya da itirazın varsa sunucuyu işletene yaz; yanıt alamazsan Kişisel Verileri Koruma Kurulu'na başvurabilirsin.")}
       </section>
     </>

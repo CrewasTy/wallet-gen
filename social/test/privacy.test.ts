@@ -219,7 +219,7 @@ test("gizlilik raporu: sunucu kendi kaydını eksiksiz ve yalnızca sahibine gö
   // Sunucunun sütunları. Buraya bir şey eklenirse "Gizlilik raporu" sayfası da güncellenmeli.
   const columns = srv.db.query<{ t: string; c: string }, []>("SELECT m.name t, group_concat(p.name, ' ') c FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' GROUP BY m.name").all();
   expect(Object.fromEntries(columns.map((x) => [x.t, x.c]))).toEqual({
-    mailbox: "id day key", token: "mb hash exp", vault: "mb version data", envelope: "id mb day data", blob: "id exp del data",
+    mailbox: "id day key", token: "mb hash exp bell", push: "id mb data", vault: "mb version data", envelope: "id mb day data", blob: "id exp del data",
     phone: "hash mb backup card", locker: "id day data", meta: "key value",
   });
 });

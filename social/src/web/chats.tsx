@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
 import * as S from "../state";
+import { AlertsOffer } from "./alerts";
 import type { Props } from "./app";
 import { prepareImage } from "./image";
 import { Friend } from "./people";
@@ -9,7 +10,8 @@ import { Avatar, Back, CopyButton, Days, ErrorLine, Icon, Modal, Page, Rich, ago
 
 const summary = (d: S.Dm) => (d.mine ? "Sen: " : "") + (d.text || (d.once ? "Bir kez açılan fotoğraf" : "Fotoğraf"));
 
-export function Chats({ s, go }: Props) {
+export function Chats(p: Props) {
+  const { s, go } = p;
   const rows = S.friends(s)
     .map(([id, f]) => ({ id, f, last: S.live(s.dms).filter(([, d]) => d.peer === id).sort((a, b) => b[1].ts - a[1].ts)[0]?.[1], n: S.unread(s, id) }))
     .sort((a, b) => (b.last?.ts ?? 0) - (a.last?.ts ?? 0));
@@ -19,6 +21,7 @@ export function Chats({ s, go }: Props) {
       <Page title="Mesajlar">
         <button type="button" class="push" onClick={() => go("people")}>Kişiler{requests > 0 && <span class="badge" aria-label={`${requests} istek`}>{requests}</span>}</button>
       </Page>
+      {rows.length > 0 && <AlertsOffer {...p} />}
       {rows.length > 0 && (
         <section class="list">
           {rows.map(({ id, f, last, n }) => (

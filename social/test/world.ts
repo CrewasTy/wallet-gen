@@ -1,14 +1,14 @@
 // Testlerin ortak sahnesi: bellek içi sunucu ve hızlı hesap açma.
 import { Client } from "../src/client";
 import { createPhrase, decodeInvite, encodeInvite, lockWithPassword } from "../src/crypto";
-import { startServer } from "../src/server";
+import { type ServerOptions, startServer } from "../src/server";
 import * as S from "../src/state";
 
 export const PASS = "uzun parola";
 
-export async function world() {
+export async function world(o: ServerOptions = {}) {
   const sms = new Map<string, string>();
-  const srv = await startServer({ web: false, rateLimit: 1e9, sendSms: (to, text) => void sms.set(to, text.match(/\d{6}/)![0]) });
+  const srv = await startServer({ web: false, rateLimit: 1e9, sendSms: (to, text) => void sms.set(to, text.match(/\d{6}/)![0]), ...o });
   let serial = 0;
   const nextPhone = () => `+90532${String(++serial).padStart(7, "0")}`;
   const confirm = async (phone: string) => {

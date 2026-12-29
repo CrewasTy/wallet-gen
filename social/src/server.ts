@@ -3,8 +3,9 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { Database } from "bun:sqlite";
-import type { Config } from "./config";
+import { type Config, contactUrl } from "./config";
 import { netsFromEnv, nodeRequest } from "./nodes";
+import { isPushService, makePusher, newPushKey } from "./push";
 import { BOX_KEY, authMessage, b64, fromUtf8, isCard, lock, newId, normalizePhone, random, sha256, unb64, unlock, utf8, verifyDetached } from "./crypto";
 
 const DAY = 86_400_000;
@@ -25,7 +26,12 @@ const CODE_TRIES = 5;
 const TICKET_TTL = 30 * 60_000;
 const FINDS_PER_DAY = 30;
 const NEVER = 9_999_999;
-const SCHEMA = 2;
+/** Bildirim biraz bekler: kişi o sırada uygulamadaysa hiç gitmez. */
+const RING_DELAY = 8000;
+/** Kutusuna bakmayan kişiye bu süre içinde ikinci bildirim gitmez. */
+const RING_EVERY = 10 * 60_000;
+const MAX_DEVICES = 10;
+const SCHEMA = 3;
 
 export type SendSms = (phone: string, text: string) => Promise<void> | void;
 
@@ -38,7 +44,7 @@ class HttpError extends Error {
 const SECURITY_HEADERS: Record<string, string> = {
   "content-security-policy":
     "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' blob:; connect-src 'self'; " +
-    "manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
   "x-robots-tag": "noindex",
@@ -64,7 +70,10 @@ export interface ServerOptions {
   /** Gerçek kripto parayla grup ücreti. Bazı ülkelerde yasak olduğu için kapalı gelir. */
   cryptoFees?: boolean;
   operator?: string;
+  /** E-posta ya da https adresi. Bildirim servisleri de istediği için verilmezse bildirim kapalıdır. */
   contact?: string;
+  ringDelay?: number;
+  isPushService?: (address: string) => boolean;
   /** Telefon özetlerinin anahtarı. Verilmezse üretilip veritabanında saklanır. */
   pepper?: string;
 }
@@ -79,13 +88,14 @@ export async function startServer(o: ServerOptions = {}) {
     PRAGMA journal_mode = WAL;
     PRAGMA secure_delete = ON;
     CREATE TABLE IF NOT EXISTS mailbox (id TEXT PRIMARY KEY, day INTEGER NOT NULL, key BLOB);
-    CREATE TABLE IF NOT EXISTS token (mb TEXT NOT NULL, hash TEXT NOT NULL, exp INTEGER, PRIMARY KEY (mb, hash));
+    CREATE TABLE IF NOT EXISTS token (mb TEXT NOT NULL, hash TEXT NOT NULL, exp INTEGER, bell INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (mb, hash));
     CREATE TABLE IF NOT EXISTS vault (mb TEXT PRIMARY KEY, version INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS envelope (id INTEGER PRIMARY KEY AUTOINCREMENT, mb TEXT NOT NULL, day INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS envelope_mb ON envelope (mb, id);
     CREATE TABLE IF NOT EXISTS blob (id TEXT PRIMARY KEY, exp INTEGER NOT NULL, del TEXT NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS phone (hash TEXT PRIMARY KEY, mb TEXT NOT NULL UNIQUE, backup TEXT NOT NULL, card TEXT);
     CREATE TABLE IF NOT EXISTS locker (id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS push (id TEXT PRIMARY KEY, mb TEXT NOT NULL, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `);
   db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('pepper', ?)").run(b64(random(32)));
@@ -95,6 +105,29 @@ export async function startServer(o: ServerOptions = {}) {
   const backupKey = new Uint8Array(createHmac("sha256", pepper).update("backup").digest());
   const wrap = (backup: string) => b64(lock(utf8(backup), backupKey));
   const unwrap = (data: string) => fromUtf8(unlock(unb64(data), backupKey));
+
+  const contact = contactUrl(o.contact ?? "");
+  if (contact) db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('push', ?)").run(JSON.stringify(await newPushKey()));
+  const push = contact ? await makePusher(JSON.parse(db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'push'").get()!.value), contact) : undefined;
+  // Kimin zilinin çalacağı ve ne zaman çaldığı yalnızca bellekte durur.
+  const bells = new Map<string, ReturnType<typeof setTimeout>>();
+  const rung = new Map<string, number>();
+  const ringSoon = (mb: string) => {
+    if (!push || bells.has(mb) || Date.now() - (rung.get(mb) ?? 0) < RING_EVERY) return;
+    if (!db.query("SELECT 1 FROM push WHERE mb = ?").get(mb)) return;
+    bells.set(mb, setTimeout(async () => {
+      bells.delete(mb);
+      rung.set(mb, Date.now());
+      const devices = db.query<{ id: string; data: string }, [string]>("SELECT id, data FROM push WHERE mb = ?").all(mb);
+      for (const { id, data } of devices)
+        if (!(await push.ring(unwrap(data)).catch(() => true))) db.query("DELETE FROM push WHERE id = ?").run(id);
+    }, (o.ringDelay ?? RING_DELAY) * (1 + Math.random() / 2)));
+  };
+  const hush = (mb: string) => {
+    clearTimeout(bells.get(mb));
+    bells.delete(mb);
+    rung.delete(mb);
+  };
 
   // Onay kodları yalnızca bellekte durur.
   const codes = new Map<string, { code: string; exp: number; tries: number; sent: number }>();
@@ -121,6 +154,7 @@ export async function startServer(o: ServerOptions = {}) {
     db.query("DELETE FROM envelope WHERE mb = ?").run(id);
     db.query("DELETE FROM vault WHERE mb = ?").run(id);
     db.query("DELETE FROM token WHERE mb = ?").run(id);
+    db.query("DELETE FROM push WHERE mb = ?").run(id);
     db.query("DELETE FROM mailbox WHERE id = ?").run(id);
   };
   sweep();
@@ -139,6 +173,7 @@ export async function startServer(o: ServerOptions = {}) {
     setInterval(() => {
       const now = Date.now();
       for (const m of [codes, tickets]) for (const [k, v] of m) if (v.exp < now) m.delete(k);
+      for (const [mb, at] of rung) if (now - at > RING_EVERY) rung.delete(mb);
     }, 60_000),
   ];
   const throttle = (req: Request, ip: string, cost: number) => {
@@ -205,13 +240,14 @@ export async function startServer(o: ServerOptions = {}) {
       case "POST /api/send/:id": {
         const hash = b64(sha256(utf8(req.headers.get("x-token") ?? "")));
         if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(id)) throw new HttpError(404, "Alıcı bulunamadı.");
-        if (!db.query("SELECT 1 FROM token WHERE mb = ? AND hash = ? AND (exp IS NULL OR exp >= ?)").get(id, hash, today()))
-          throw new HttpError(403, "Bu kişiye teslim izni yok.");
+        const token = db.query<{ bell: number }, [string, string, number]>("SELECT bell FROM token WHERE mb = ? AND hash = ? AND (exp IS NULL OR exp >= ?)").get(id, hash, today());
+        if (!token) throw new HttpError(403, "Bu kişiye teslim izni yok.");
         const data = await readBody(req, MAX_ENVELOPE);
         if (data.length < 1024) throw new HttpError(400, "Geçersiz zarf.");
         const used = db.query<{ n: number }, [string]>("SELECT COALESCE(SUM(LENGTH(data)), 0) n FROM envelope WHERE mb = ?").get(id)!.n;
         if (used + data.length > MAX_INBOX_BYTES) throw new HttpError(507, "Alıcının kutusu dolu.");
         db.query("INSERT INTO envelope (mb, day, data) VALUES (?, ?, ?)").run(id, today(), data);
+        if (token.bell) ringSoon(id);
         return Response.json({ ok: true });
       }
       case "GET /api/key/:id": {
@@ -251,7 +287,8 @@ export async function startServer(o: ServerOptions = {}) {
       /* --- Cüzdan ağı --- */
       case "GET /api/config":
         return Response.json({
-          sms: !!o.sendSms, nets: Object.keys(o.nets ?? {}), cryptoFees: o.cryptoFees === true, operator: o.operator ?? "", contact: o.contact ?? "",
+          sms: !!o.sendSms, nets: Object.keys(o.nets ?? {}), cryptoFees: o.cryptoFees === true,
+          push: push?.key ?? "", operator: o.operator ?? "", contact: o.contact ?? "",
         } satisfies Config);
       case "POST /api/net/:id": {
         const url = Object.hasOwn(o.nets ?? {}, id) ? o.nets![id] : undefined;
@@ -375,16 +412,18 @@ export async function startServer(o: ServerOptions = {}) {
         const vault = db.query<{ size: number; sample: Uint8Array }, [string]>("SELECT LENGTH(data) size, SUBSTR(data, 1, 48) sample FROM vault WHERE mb = ?").get(mb);
         const inbox = db.query<{ count: number; size: number }, [string]>("SELECT COUNT(*) count, COALESCE(SUM(LENGTH(data)), 0) size FROM envelope WHERE mb = ?").get(mb);
         const phone = db.query<{ hash: string; card: string | null }, [string]>("SELECT hash, card FROM phone WHERE mb = ?").get(mb);
+        const devices = db.query<{ n: number }, [string]>("SELECT COUNT(*) n FROM push WHERE mb = ?").get(mb)!.n;
         return Response.json({
-          day: today(), inbox, vault: { size: vault?.size ?? 0, sample: vault ? b64(vault.sample) : "" },
+          day: today(), inbox, devices, vault: { size: vault?.size ?? 0, sample: vault ? b64(vault.sample) : "" },
           phone: phone && { hash: phone.hash, listed: phone.card !== null },
         });
       }
       case "PUT /api/mailbox": {
         const body = await readBody(req, 4096);
         const mb = auth(req, path, body);
-        const { tokenHash: hash, key } = json(body);
-        if (typeof hash !== "string" || !/^[\w-]{43}$/.test(hash) || typeof key !== "string" || !/^[\w-]+$/.test(key)) throw new HttpError(400, "Geçersiz istek.");
+        const { tokenHash: hash, bellHash: bell = null, key } = json(body);
+        const isHash = (v: unknown): v is string => typeof v === "string" && /^[\w-]{43}$/.test(v);
+        if (!isHash(hash) || (bell !== null && !isHash(bell)) || typeof key !== "string" || !/^[\w-]+$/.test(key)) throw new HttpError(400, "Geçersiz istek.");
         const box = unb64(key);
         if (box.length !== BOX_KEY) throw new HttpError(400, "Geçersiz istek.");
         // Numarasız hesap da açılabilir; toplu üretimi yavaşlatmak için pahalı sayılır.
@@ -392,10 +431,26 @@ export async function startServer(o: ServerOptions = {}) {
         db.transaction(() => {
           db.query("INSERT INTO mailbox (id, day, key) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, key = excluded.key").run(mb, today(), box);
           // Eski anahtar kısa süre daha geçerli kalır: iki arkadaş aynı anda yenilerse birbirine ulaşabilsin.
-          db.query("UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ?").run(today() + TOKEN_GRACE_DAYS, mb, hash);
+          db.query("UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ? AND bell = 0").run(today() + TOKEN_GRACE_DAYS, mb, hash);
           db.query("INSERT INTO token (mb, hash, exp) VALUES (?, ?, NULL) ON CONFLICT DO UPDATE SET exp = NULL").run(mb, hash);
+          // Zilin eski anahtarı hemen geçersizdir: çıkarılan arkadaş bildirim gönderemesin.
+          db.query("DELETE FROM token WHERE mb = ? AND bell = 1").run(mb);
+          if (bell) db.query("INSERT INTO token (mb, hash, exp, bell) VALUES (?, ?, NULL, 1)").run(mb, bell);
         })();
         return Response.json({ ok: true });
+      }
+      case "PUT /api/push": {
+        const body = await readBody(req, 4096);
+        const mb = auth(req, path, body);
+        known(mb);
+        const { address, on } = json(body);
+        if (!push) throw new HttpError(503, "Bu sunucu bildirim göndermiyor.");
+        if (typeof address !== "string" || !(o.isPushService ?? isPushService)(address)) throw new HttpError(400, "Bu tarayıcının bildirim servisi desteklenmiyor.");
+        const device = createHmac("sha256", pepper).update(address).digest("base64url");
+        if (on === true) db.query("INSERT OR REPLACE INTO push (id, mb, data) VALUES (?, ?, ?)").run(device, mb, wrap(address));
+        else db.query("DELETE FROM push WHERE id = ? AND mb = ?").run(device, mb);
+        db.query("DELETE FROM push WHERE mb = ?1 AND id NOT IN (SELECT id FROM push WHERE mb = ?1 ORDER BY rowid DESC LIMIT ?2)").run(mb, MAX_DEVICES);
+        return Response.json({ devices: db.query<{ n: number }, [string]>("SELECT COUNT(*) n FROM push WHERE mb = ?").get(mb)!.n });
       }
       case "GET /api/vault": {
         const mb = auth(req, path, new Uint8Array());
@@ -419,6 +474,7 @@ export async function startServer(o: ServerOptions = {}) {
       case "GET /api/inbox": {
         const mb = auth(req, path, new Uint8Array());
         known(mb);
+        if (!req.headers.has("x-away")) hush(mb);
         const rows = db.query<{ id: number; data: Uint8Array }, [string]>("SELECT id, data FROM envelope WHERE mb = ? ORDER BY id LIMIT 101").all(mb);
         const version = db.query<{ version: number }, [string]>("SELECT version FROM vault WHERE mb = ?").get(mb)?.version ?? 0;
         return Response.json({ version, more: rows.length > 100, items: rows.slice(0, 100).map((r) => ({ id: r.id, d: b64(r.data) })) });
@@ -477,6 +533,7 @@ export async function startServer(o: ServerOptions = {}) {
     sweep,
     stop() {
       timers.forEach(clearInterval);
+      bells.forEach(clearTimeout);
       server.stop(true);
       db.close();
     },

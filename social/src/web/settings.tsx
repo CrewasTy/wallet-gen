@@ -4,6 +4,7 @@ import { changeDevice, clearPanic, lockWithPassword, openDevice, setPanic } from
 import { exportData } from "../export";
 import * as S from "../state";
 import { hasWallet, openWallet, relockWallet } from "../wallet";
+import { AlertsPage } from "./alerts";
 import type { Props } from "./app";
 import { PasswordField, deviceKey, saveDevice, walletWarning, wipeDevice } from "./gate";
 import { InstallPage, isInstalled } from "./install";
@@ -17,6 +18,7 @@ export type Sub = Props & { onBack: () => void; lock: () => void };
 const PAGES = [
   ["look", "drop", "Görünüm", "Arka plan ve tema", LookPage],
   ["privacy", "eye", "Gizlilik", "Seni kim bulur, neyi görür, ne zaman silinir", PrivacyPage],
+  ["alerts", "bell", "Bildirimler", "Uygulama kapalıyken haber ver", AlertsPage],
   ["security", "key", "Giriş ve kilit", "Telefon, cüzdan, parola, panik parolası", SecurityPage],
   ["report", "check", "Gizlilik raporu", "Sunucunun hakkında bildiği her şey", ReportPage],
   ["account", "people", "Hesap", "Adın, verilerin, hesabı silme", AccountPage],

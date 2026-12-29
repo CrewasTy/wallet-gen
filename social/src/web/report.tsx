@@ -44,6 +44,7 @@ export function ReportPage({ c, s, go, onBack }: Sub) {
             {view.phone
               ? fact("Telefonun", `Numaranın kendisi değil, özeti. Yanında parolanla kilitli hesap yedeğin${view.phone.listed ? " ve numaranla bulunmaya izin verdiğin için davet kartın" : ""} durur:`, view.phone.hash)
               : fact("Telefonun", "Bağlı değil, sunucuda numaran yok.")}
+            {fact("Bildirimlerin", view.devices ? `${view.devices} cihazının bildirim adresi kilitli durur. Kişisel bir şey gelince sunucu o cihazı uyandırır.` : "Kapalı, sunucuda cihaz adresin yok.")}
           </>
         )}
       </section>
