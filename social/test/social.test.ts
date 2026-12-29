@@ -225,7 +225,20 @@ test("uydurma yorum gösterilmez; kapatılan yorum kutusuna yazılamaz; engellen
   expect(await put(q, random(1100))).toBe(200);
   expect(await put(newId(), random(9000))).toBe(413);
   expect(await put(x, fake(x, bora, bora.keys.id))).toBe(409);
-  expect((await ada.talk(id, at(ada, id), refOf(ada, ada), 50)).says.map((s) => s.text)).toEqual(["gerçek"]);
+  expect((await bora.talk(id, p, ref, 50)).says.map((s) => s.text)).toEqual(["gerçek"]);
+  // Kutu çöple doldurulursa paylaşanın uygulaması temizler, yazılacak yer yine açılır
+  const fill = srv.db.query("INSERT INTO say (talk, id, del, data) VALUES (?, ?, 'x', ?)");
+  for (let i = 5; i < 1000; i++) fill.run(id, newId(), random(200));
+  await expect(bora.say(id, p, ref, "sığmadı")).rejects.toThrow("sınırına");
+  expect((await ada.talk(id, at(ada, id), refOf(ada, ada), 2)).count).toBe(1000);
+  for (let i = 0; i < 100 && ada.talks.get(id)!.count > 1; i++) await Bun.sleep(10);
+  expect(ada.talks.get(id)).toMatchObject({ count: 1, junk: [], says: [{ text: "gerçek" }] });
+  await bora.say(id, p, ref, "sığdı");
+  expect((await cem.talk(id, at(cem, id), ref, 50)).says.map((s) => s.text)).toEqual(["gerçek", "sığdı"]);
+  // Paylaşan olmayan toplu silemez
+  const [first] = (await cem.talk(id, at(cem, id), ref, 50)).says;
+  await bora.unsay(id, p, first!);
+  expect((await cem.talk(id, at(cem, id), ref, 50)).count).toBe(2);
 
   await ada.mutate((s) => P.setMute(s, id, true));
   await expect(bora.say(id, p, ref, "geç kaldım")).rejects.toThrow("kapalı");

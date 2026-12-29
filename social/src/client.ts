@@ -3,6 +3,7 @@ import {
   type Card, type Keys, type Locker, type PageRef, authMessage, b64, boxPrint, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, lockerSeed, markOf, newId, normalizePhone,
   type Pair, openLocker, openSeal, passOf, random, seal, sha256, signDetached, unb64, unlock, utf8,
 } from "./crypto";
+import { MAX_SAYS } from "./config";
 import { follows } from "./follow";
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
 import { endOrders, ownJobs, spread } from "./jobs";
@@ -50,6 +51,8 @@ export interface Talk {
   count: number;
   /** En yeni yorumlar, eskiden yeniye; en çok `tail` tane. */
   says: Say[];
+  /** Açılmayan yorumlar: kutu dolsun diye yollanmış olabilir. */
+  junk: string[];
   tail: number;
 }
 
@@ -81,6 +84,7 @@ export class Client {
   readonly pages = new Map<string, PageData>();
   readonly talks = new Map<string, Talk>();
   readonly met = new Map<string, Person>();
+  private sweeping = new Set<string>();
   private boxKeys = new Map<string, Uint8Array>();
   private seenAt = 0;
   private dirty = false;
@@ -480,11 +484,24 @@ export class Client {
     const old = this.talks.get(id);
     const talk = await fetchTalk(id, p, ref, tail, { origin: this.origin, like: hash(markOf(this.keys, "like", id)), old });
     // Engellenen kişinin yorumu görünmez; kendi paylaşımımızdaysa silinir.
-    const hidden = talk.says.filter((x) => get(this.state.blocked, x.from));
-    if (p.mine) for (const x of hidden) void this.unsay(id, p, x).catch(() => {});
-    const shown = { ...talk, says: talk.says.filter((x) => !hidden.includes(x)) };
+    const says = talk.says.filter((x) => !get(this.state.blocked, x.from));
+    const hides = says.length < talk.says.length;
+    if (p.mine && (talk.junk.length || hides)) void this.sweep(id, p, ref, tail).catch(() => {});
+    const shown = hides ? { ...talk, says } : talk;
     this.keep(id, shown);
     return shown;
+  }
+  /** Paylaşımımızın altından engellediklerimizin yorumlarını ve açılmayanları siler. */
+  private async sweep(id: string, p: Post, ref: PageRef, tail: number) {
+    if (this.sweeping.has(id)) return;
+    this.sweeping.add(id);
+    try {
+      const { says, junk } = await fetchTalk(id, p, ref, MAX_SAYS, { origin: this.origin });
+      await this.dropSays(id, [...junk, ...says.filter((x) => get(this.state.blocked, x.from)).map((x) => x.id)]);
+      await this.talk(id, p, ref, tail);
+    } finally {
+      this.sweeping.delete(id);
+    }
   }
   private keep(id: string, talk: Talk) {
     if (this.talks.get(id) === talk) return;
@@ -527,12 +544,16 @@ export class Client {
     });
   }
   private dropSay(talk: string, id: string) {
-    return this.request("POST", "/api/unsay", json({ talk, id, del: markOf(this.keys, "say", id) }));
+    return this.request("POST", "/api/unsay", json({ talk, ids: [id], del: markOf(this.keys, "say", id) }));
+  }
+  /** Kendi paylaşımımızın altındakileri, kim yazmış olursa olsun, siler. */
+  private dropSays(talk: string, ids: string[]) {
+    return signedSend(this.keys.page, this.origin, "POST", "/api/unsay", json({ talk, ids }));
   }
   /** Yorumu siler: kendi yazdığımızı ya da kendi paylaşımımızın altındakini. */
   async unsay(id: string, p: Post, say: Say) {
     const own = say.from === this.keys.id;
-    await (own ? this.dropSay(id, say.id) : signedSend(this.keys.page, this.origin, "POST", "/api/unsay", json({ talk: id, id: say.id })))
+    await (own ? this.dropSay(id, say.id) : this.dropSays(id, [say.id]))
       .catch((e) => (e instanceof ApiError && e.status === 404 ? undefined : Promise.reject(e)));
     const old = this.talks.get(id);
     if (old?.says.some((x) => x.id === say.id)) this.keep(id, { ...old, v: 0, count: old.count - 1, says: old.says.filter((x) => x.id !== say.id) });
@@ -672,10 +693,11 @@ export async function fetchTalk(id: string, p: Post, ref: PageRef, tail: number,
   const res = await send(o.origin ?? "", "GET", `/api/talk/${id}`, undefined, {
     "x-pass": passOf(ref), "x-tail": String(tail), ...(o.like && { "x-like": o.like }), ...(old && { "x-v": String(old.v) }),
   });
-  const { says, ...rest } = (await res.json()) as Omit<Talk, "says" | "tail"> & { says?: { id: string; d: string }[] };
+  const { says, ...rest } = (await res.json()) as Omit<Talk, "says" | "tail" | "junk"> & { says?: { id: string; d: string }[] };
   if (!says) return old!;
   const known = new Map(o.old?.says.map((x) => [x.id, x]));
-  return { ...rest, tail, says: says.flatMap((x) => known.get(x.id) ?? openSay(id, p.tk ?? "", x.id, unb64(x.d)) ?? []) };
+  const all = says.map((x) => ({ id: x.id, say: known.get(x.id) ?? openSay(id, p.tk ?? "", x.id, unb64(x.d)) }));
+  return { ...rest, tail, says: all.flatMap((x) => x.say ?? []), junk: all.filter((x) => !x.say).map((x) => x.id) };
 }
 
 function signedSend(pair: Pair, origin: string, method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {

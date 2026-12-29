@@ -242,11 +242,11 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       return ok();
     }
     case "POST /api/unsay": {
-      const { talk, id: say, del } = JSON.parse(text()) as { talk: string; id: string; del?: string };
+      const { talk, ids, del } = JSON.parse(text()) as { talk: string; ids: string[]; del?: string };
       const t = talks.get(talk);
-      const x = t?.says.find((y) => y.id === say && y.d && (del ? y.del === hashOf(del) : t.page === mb));
-      if (!t || !x) return fail(404, "Bu yorum artık yok.");
-      delete x.d;
+      const gone = t?.says.filter((y) => y.d && ids.includes(y.id) && (del ? y.del === hashOf(del) : t.page === mb)) ?? [];
+      if (!t || !gone.length) return fail(404, "Bu yorum artık yok.");
+      for (const x of gone) delete x.d;
       touch(talk, t);
       return ok();
     }

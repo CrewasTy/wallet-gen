@@ -3,7 +3,7 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { Database } from "bun:sqlite";
-import { type Config, MAX_TALKS, contactUrl } from "./config";
+import { type Config, MAX_SAYS, MAX_TALKS, contactUrl } from "./config";
 import { netsFromEnv, nodeRequest } from "./nodes";
 import { isPushService, makePusher, newPushKey } from "./push";
 import { BOX_KEY, authMessage, b64, fromUtf8, isCard, lock, newId, normalizePhone, random, sha256, unb64, unlock, utf8, verifyDetached } from "./crypto";
@@ -21,8 +21,8 @@ const MAX_INBOX_BYTES = 32 * 1024 * 1024;
 const MAX_DOOR_BYTES = 4 * 1024 * 1024;
 const MAX_PAGE = 1536 * 1024;
 const MAX_SAY = 8 * 1024;
-/** Bir yorum kutusundaki yorum ve beğeni sınırı. */
-const MAX_SAYS = 1000;
+/** Silinenlerin yeri de sayılınca bir yorum kutusunda en çok bu kadar satır olur. */
+const MAX_ROWS = 20 * MAX_SAYS;
 const MAX_LIKES = 20_000;
 const MAX_BLOB_BYTES = Number(process.env.MAX_BLOB_BYTES ?? 5 * 1024 ** 3);
 const SKEW = 5 * 60_000;
@@ -373,7 +373,8 @@ export async function startServer(o: ServerOptions = {}) {
         const data = await readBody(req, MAX_SAY);
         if (!isId(say) || !isHash(del) || data.length < 100) throw new HttpError(400, "Geçersiz istek.");
         if (closed) throw new HttpError(403, "Bu paylaşım yoruma kapalı.");
-        if (db.query<{ n: number }, [string]>("SELECT COUNT(*) n FROM say WHERE talk = ?").get(id)!.n >= MAX_SAYS) throw new HttpError(507, "Bu paylaşım yorum sınırına ulaştı.");
+        const { n, rows } = db.query<{ n: number; rows: number }, [string]>("SELECT COUNT(data) n, COUNT(*) rows FROM say WHERE talk = ?").get(id)!;
+        if (n >= MAX_SAYS || rows >= MAX_ROWS) throw new HttpError(507, "Bu paylaşım yorum sınırına ulaştı.");
         makeRoom(data.length);
         // Silinen yorumun yeri boş kalır; aynı yorum başkası eliyle geri konamaz.
         if (!db.query("INSERT OR IGNORE INTO say (talk, id, del, data) VALUES (?, ?, ?, ?)").run(id, say, del, data).changes) throw new HttpError(409, "Bu yorum zaten var.");
@@ -393,15 +394,19 @@ export async function startServer(o: ServerOptions = {}) {
       case "DELETE /api/talk/:id":
         if (db.query("DELETE FROM likes WHERE talk = ? AND id = ?").run(id, hashOf(req.headers.get("x-delete"))).changes) touch(id);
         return Response.json({ ok: true });
-      /* Yorumu yazan koduyla, paylaşan imzasıyla siler. */
+      /* Yorumları yazan koduyla, paylaşan imzasıyla siler. */
       case "POST /api/unsay": {
-        const body = await readBody(req, 1024);
-        const { talk, id: say, del } = json(body);
-        if (!isId(talk) || !isId(say)) throw new HttpError(400, "Geçersiz istek.");
-        const { changes } = typeof del === "string"
-          ? db.query("UPDATE say SET data = NULL WHERE talk = ? AND id = ? AND del = ?").run(talk, say, hashOf(del))
-          : db.query("UPDATE say SET data = NULL WHERE talk = ? AND id = ? AND talk IN (SELECT id FROM talk WHERE page = ?)").run(talk, say, auth(req, path, body));
-        if (!changes) throw new HttpError(404, "Bu yorum artık yok.");
+        const body = await readBody(req, 64 * 1024);
+        const { talk, ids, del } = json(body);
+        if (!isId(talk) || !Array.isArray(ids) || ids.length > MAX_SAYS || !ids.every(isId)) throw new HttpError(400, "Geçersiz istek.");
+        const by = typeof del === "string" ? "del = ?" : "talk IN (SELECT id FROM talk WHERE page = ?)";
+        const proof = typeof del === "string" ? hashOf(del) : auth(req, path, body);
+        const drop = db.query(`UPDATE say SET data = NULL WHERE talk = ? AND id = ? AND data IS NOT NULL AND ${by}`);
+        let gone = 0;
+        db.transaction(() => {
+          for (const x of ids) gone += drop.run(talk, x, proof).changes;
+        })();
+        if (!gone) throw new HttpError(404, "Bu yorum artık yok.");
         touch(talk);
         return Response.json({ ok: true });
       }

@@ -14,6 +14,8 @@ export interface Config {
 
 /** Bir profil sayfasındaki paylaşımlardan en çok bu kadarının yorum kutusu olur. */
 export const MAX_TALKS = 3000;
+/** Bir yorum kutusundaki yorum sınırı. */
+export const MAX_SAYS = 1000;
 
 /** İletişim bilgisinin adresi: site ya da e-posta. Başka bir şey yazılmışsa boş döner. */
 export const contactUrl = (text: string) =>

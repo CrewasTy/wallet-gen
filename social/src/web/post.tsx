@@ -1,6 +1,7 @@
 // Paylaşım kartı ve kendi sayfası: beğeni, yorum, yeniden paylaşım, yönetim.
 import { useEffect, useRef, useState } from "preact/hooks";
 import { ApiError, type Client } from "../client";
+import { MAX_SAYS } from "../config";
 import { pinPost, reportPost } from "../groups";
 import type { Person } from "../page";
 import * as P from "../posts";
@@ -15,7 +16,6 @@ import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, Rich, ago, left, u
 /** Kartın altında görünen son yorumlar ve paylaşımın sayfasında ilk inenler. */
 const PEEK = 2;
 export const FIRST = 50;
-export const ALL = 1000;
 const REFRESH = 10_000;
 
 /** Paylaşımın yorum kutusunu getirir. `every`: açık sayfada bu sıklıkla yenilenir. `stamp` değişince hemen bakılır. */
@@ -145,7 +145,7 @@ export function PostView(p: CardProps) {
       {whole && (g || ref) && (
         <Comments
           c={c} s={s} visit={visit} post={post} says={says} count={count} closed={mine && !g ? post.mute === true || !s.privacy.comments : talk?.closed === true} loading={!g && !talk}
-          onMore={tail < ALL ? () => setTail(ALL) : undefined}
+          onMore={tail < MAX_SAYS ? () => setTail(MAX_SAYS) : undefined}
           note={g ? (solo ? `Yanıtını yalnızca ${nameOf(c, s, g.owner, post.group)} görür.` : "Yanıtını bütün grup görür.") : readersOf(c, s, post)}
           onSend={(text, re) => (g ? c.mutate((st, k) => P.addReply(st, k, id, text)) : c.say(id, post, ref!, text, re, c.pages.get(post.from)?.card))}
           onRemove={g ? undefined : (x) => c.unsay(id, post, x)}

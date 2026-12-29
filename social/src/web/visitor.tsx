@@ -1,13 +1,14 @@
 // Herkese açık profilin, hesabı olmayana görünen hâli. Yalnızca okunur: takip, beğeni ve yorum için hesap gerekir.
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { ApiError, type Talk, fetchImage, fetchPage, fetchTalk } from "../client";
+import { MAX_SAYS } from "../config";
 import type { PageRef } from "../crypto";
 import type { PageData, Person } from "../page";
 import type { Post } from "../posts";
 import { Curtain, Frame, Grid, Quote } from "./frame";
 import { Album, Media } from "./media";
 import { usePlaces } from "./places";
-import { FIRST, ALL, threads } from "./post";
+import { FIRST, threads } from "./post";
 import { Closed, ProfileHead, ReportPerson } from "./profile";
 import { Avatar, ErrorLine, Icon, Modal, Page, Rich, ago, errorText, left } from "./ui";
 
@@ -133,7 +134,7 @@ function Shown({ page, id, post, enter, visit, back }: { page: PageData; id: str
       </article>
       {talk && (
         <section class="panel comments" aria-label="Yorumlar">
-          {talk.count > says.length && tail < ALL && <button type="button" class="quiet" onClick={() => setTail(ALL)}>Daha eski yorumları göster</button>}
+          {talk.count > says.length && tail < MAX_SAYS && <button type="button" class="quiet" onClick={() => setTail(MAX_SAYS)}>Daha eski yorumları göster</button>}
           {threads(says).map(([x, nested]) => (
             <div class={`comment ${nested ? "nested" : ""}`} key={x.id}>
               <Avatar id={x.from} name={x.name} size={nested ? 26 : 34} />
