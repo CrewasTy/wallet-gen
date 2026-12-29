@@ -7,17 +7,29 @@ import {
 import * as S from "../src/state";
 import { startServer } from "../src/server";
 
+const sms = new Map<string, string>();
+let serial = 0;
+const PASS = "uzun parola";
 let srv: Awaited<ReturnType<typeof startServer>>;
 beforeAll(async () => {
-  srv = await startServer({ web: false, rateLimit: 1e9 });
+  srv = await startServer({ web: false, rateLimit: 1e9, sendSms: (to, text) => void sms.set(to, text.match(/\d{6}/)![0]) });
 });
 afterAll(() => srv.stop());
 
-const user = async (name: string) => {
-  const c = await Client.create(createPhrase(), name, srv.url);
+const nextPhone = () => `+90532${String(++serial).padStart(7, "0")}`;
+const confirm = async (phone: string) => {
+  await Client.requestCode(phone, srv.url);
+  return Client.confirmCode(phone, sms.get(phone)!, srv.url);
+};
+const user = async (name: string, privacy: Partial<S.Privacy> = {}, phone = nextPhone()) => {
+  const phrase = createPhrase();
+  const c = await Client.create(phrase, name, await confirm(phone), await backupOf(phrase), privacy, srv.url);
   c.jitter = 0;
   return c;
 };
+// scrypt yavaş olduğu için ortak bir yedek kullanılır; gerçek yedek telefon testinde denenir.
+let shared: Promise<string> | undefined;
+const backupOf = (phrase: string) => (shared ??= lockWithPassword(phrase, PASS));
 const invite = (c: Client) => encodeInvite(S.myCard(c.state, c.keys));
 const befriend = async (a: Client, b: Client) => {
   await b.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
@@ -89,7 +101,7 @@ test("arkadaşlık, paylaşım, beğeni, yanıt ve mesaj akışı", async () => 
   expect(S.unread(a.state, b.keys.id)).toBe(1);
   expect(S.live(c.state.replies)).toHaveLength(0);
 
-  await a.mutate((s, k) => S.deletePost(s, k, id));
+  await a.mutate((s, k) => S.deletePost(s, k, id, true));
   await settle(a, b);
   expect(texts(b)).toEqual(["herkese"]);
   expect(S.live(b.state.replies)).toHaveLength(0);
@@ -100,12 +112,12 @@ test("sunucu veritabanında ne içerik ne sosyal kimlik ne isim bulunur", async 
   await befriend(a, b);
   await a.mutate((s) => S.sendDm(s, b.keys.id, "COKGIZLI"));
   await a.flush();
-  const dump = ["mailbox", "token", "vault", "envelope", "blob"]
+  const dump = ["mailbox", "token", "vault", "envelope", "blob", "phone"]
     .flatMap((t) => srv.db.query(`SELECT * FROM ${t}`).all() as any[])
     .map((r) => Object.values(r).map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString("latin1") : String(v))).join("|"))
     .join("\n");
   expect(dump).toContain(S.myCard(a.state, a.keys).mb); // döküm gerçekten dolu
-  for (const secret of ["GizliAda", "GizliBora", "COKGIZLI", a.keys.id, b.keys.id, a.state.token.v]) expect(dump).not.toContain(secret);
+  for (const secret of ["GizliAda", "GizliBora", "COKGIZLI", a.keys.id, b.keys.id, a.state.token.v, a.state.me.phone, a.state.me.phone.slice(1)]) expect(dump).not.toContain(secret);
 });
 
 test("çıkarılan kişi bir daha ulaşamaz, kalan arkadaşlar etkilenmez", async () => {
@@ -177,18 +189,37 @@ test("davet yenilenince eski davet, reddedilince eski istek işlemez; geri çeki
   expect(S.live(a.state.contacts)).toHaveLength(0);
 });
 
-test("süresi dolan içerik silinir, 30 günden uzun süre kabul edilmez", async () => {
+test("süre: dolan silinir, silinene kadar olan durur, sonradan değişebilir", async () => {
   const [a, b] = [await user("A"), await user("B")];
   await befriend(a, b);
   const now = Date.now();
   const m = (t: string, body: any) => ({ id: newId(), t, ts: now, from: b.keys.id, to: a.keys.id, b: body });
-  S.apply(a.state, a.keys, m("post", { text: "sonsuz", exp: now + 1000 * S.DAY }));
+  S.apply(a.state, a.keys, m("post", { text: "bozuk", exp: "yarın" }));
+  S.apply(a.state, a.keys, { ...m("post", { text: "eski zarf", exp: 0 }), ts: now - 61 * S.DAY });
   S.apply(a.state, a.keys, m("dm", { text: "x", days: 1 }));
-  expect(S.live(a.state.posts)[0]![1].exp).toBeLessThanOrEqual(Date.now() + 30 * S.DAY);
+  const kept = await b.mutate((s, k) => S.addPost(s, k, { text: "kalıcı", days: S.FOREVER }));
+  await b.mutate((s, k) => S.addPost(s, k, { text: "saatlik", days: 1 / 24 }));
+  await settle(b, a);
+  expect(texts(a)).toEqual(["kalıcı", "saatlik"]);
+  S.prune(a.state, now + 2 * 3_600_000);
+  expect(texts(a)).toEqual(["kalıcı"]);
   S.prune(a.state, now + 2 * S.DAY);
   expect(dms(a)).toEqual([]);
-  S.prune(a.state, now + 31 * S.DAY);
-  expect(texts(a)).toEqual([]);
+  const later = structuredClone(a.state);
+  S.prune(later, now + 5000 * S.DAY);
+  expect(S.live(later.posts)).toHaveLength(1);
+  // Sonradan süre verilir; yalnızca sahibi değiştirebilir
+  await a.mutate((s, k) => S.setPostDays(s, k, kept, 1));
+  expect(a.state.posts[kept]!.exp).toBe(0);
+  await b.mutate((s, k) => S.setPostDays(s, k, kept, 1));
+  await settle(b, a);
+  expect(a.state.posts[kept]!.exp).toBe(b.state.posts[kept]!.exp);
+  expect(a.state.posts[kept]!.exp).toBeGreaterThan(now);
+  // Yalnızca benden sil: arkadaşta kalır
+  await b.mutate((s, k) => S.deletePost(s, k, kept, false));
+  await settle(b, a);
+  expect(texts(b)).not.toContain("kalıcı");
+  expect(texts(a)).toEqual(["kalıcı"]);
 });
 
 test("yetki: başkasının paylaşımı silinemez, arkadaş olmayan yazamaz", async () => {
@@ -240,4 +271,100 @@ test("görsel şifreli gider gelir; hesap silme her şeyi kaldırır", async () 
   expect(b.fetchImage(got)).rejects.toThrow();
   expect(S.friends(b.state)).toHaveLength(0);
   expect(Client.open(a.phrase, srv.url)).rejects.toThrow("bulunamadı");
+});
+
+test("telefon: kod zorunlu, tek kullanımlık; yeni cihazda numara ve parola ile giriş", async () => {
+  const phone = nextPhone();
+  const phrase = createPhrase();
+  const fake = { phone, ticket: "yok", backup: null };
+  const backup = await lockWithPassword(phrase, PASS);
+  expect(Client.create(phrase, "X", fake, backup, {}, srv.url)).rejects.toThrow("onay");
+  expect(Client.confirmCode(phone, "123456", srv.url)).rejects.toThrow("süresi");
+  const t = await confirm(phone);
+  expect(t.backup).toBeNull();
+  expect(Client.requestCode("123", srv.url)).rejects.toThrow("geçersiz");
+  const a = await Client.create(phrase, "Ada", t, backup, {}, srv.url);
+  expect(Client.create(createPhrase(), "Y", t, backup, {}, srv.url)).rejects.toThrow("onay");
+  const again = await confirm(phone);
+  const a2 = await Client.open(await unlockWithPassword(again.backup!, PASS), srv.url);
+  expect(a2.state.me).toMatchObject({ name: "Ada", phone });
+  await a.changePassword("yepyeni parola");
+  const third = await confirm(phone);
+  expect(await unlockWithPassword(third.backup!, "yepyeni parola")).toBe(phrase);
+  // Numara yeni hesaba geçerse eski hesap yaşar ama artık numarayla açılmaz
+  const c = await user("Yeni", {}, phone);
+  await a.sync();
+  expect(a.changePassword("baska parola")).rejects.toThrow("bağlı değil");
+  expect(c.state.contacts).toEqual({});
+});
+
+test("telefon: hatalı kod denemesi ve art arda istek sınırlanır, SMS yoksa kayıt kapalıdır", async () => {
+  const phone = nextPhone();
+  await Client.requestCode(phone, srv.url);
+  expect(Client.requestCode(phone, srv.url)).rejects.toThrow("bir dakika");
+  const good = sms.get(phone)!;
+  const bad = good === "000000" ? "000001" : "000000";
+  for (let i = 0; i < 5; i++) await expect(Client.confirmCode(phone, bad, srv.url)).rejects.toThrow("yanlış");
+  await expect(Client.confirmCode(phone, good, srv.url)).rejects.toThrow("süresi");
+  const off = await startServer({ web: false });
+  await expect(Client.requestCode(phone, off.url)).rejects.toThrow("ayarlı değil");
+  off.stop();
+});
+
+test("gizlilik: numarayla bulunma ve numarayı gösterme", async () => {
+  const [a, b] = [await user("A"), await user("B")];
+  await expect(b.findByPhone(a.state.me.phone)).rejects.toThrow("bulunabilen");
+  await a.setPrivacy({ findable: true });
+  await a.mutate(S.rotateToken); // rehberdeki kart yenilenen anahtarı izler
+  const card = await b.findByPhone(a.state.me.phone);
+  await b.mutate((s, k) => S.addByInvite(s, k, card));
+  await settle(b, a);
+  await a.mutate((s, k) => S.accept(s, k, b.keys.id));
+  await settle(a, b);
+  expect(b.state.contacts[a.keys.id]!.phone).toBeUndefined();
+  await a.setPrivacy({ showPhone: true });
+  await settle(a, b);
+  expect(b.state.contacts[a.keys.id]!.phone).toBe(a.state.me.phone);
+  await a.setPrivacy({ showPhone: false, findable: false });
+  await settle(a, b);
+  expect(b.state.contacts[a.keys.id]!.phone).toBeUndefined();
+  await expect(b.findByPhone(a.state.me.phone)).rejects.toThrow("bulunabilen");
+});
+
+test("gizlilik: son görülme, okundu bilgisi ve istek kapatma", async () => {
+  const [a, b, c] = [await user("A"), await user("B"), await user("C")];
+  await befriend(a, b);
+  await a.active();
+  await a.mutate((s) => S.sendDm(s, b.keys.id, "merhaba"));
+  await settle(a, b);
+  await b.mutate((s) => S.markRead(s, a.keys.id));
+  await settle(b, a);
+  expect(S.live(b.state.seen)).toHaveLength(0);
+  expect(a.state.readBy).toEqual({});
+
+  await a.setPrivacy({ lastSeen: true });
+  await b.setPrivacy({ readReceipts: true });
+  await a.active();
+  await b.mutate((s) => S.markRead(s, a.keys.id));
+  await settle(a, b);
+  expect(S.live(b.state.seen)).toHaveLength(1);
+  expect(a.state.readBy[b.keys.id]!.ts).toBe(S.live(a.state.dms)[0]![1].ts);
+  await a.setPrivacy({ lastSeen: false, requests: false });
+  await settle(a, b);
+  expect(S.live(b.state.seen)).toHaveLength(0);
+
+  await c.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
+  await settle(c, a);
+  expect(S.get(a.state.contacts, c.keys.id)).toBeUndefined();
+});
+
+test("kasa dolunca başkalarının en eski içeriği gider, kendi içeriğin kalır", () => {
+  const s = S.newState("A");
+  const post = (from: string, ts: number, to?: string[]) => ({ u: ts, from, ts, text: "x".repeat(2000), exp: 0, to });
+  for (let i = 0; i < 50; i++) s.posts[`o${i}`] = post("o", i + 1);
+  s.posts.mine = post("ben", 0, []);
+  expect(S.serialize(s, 60_000).length).toBeLessThanOrEqual(60_000);
+  expect(S.get(s.posts, "mine")).toBeDefined();
+  expect(S.get(s.posts, "o0")).toBeUndefined();
+  expect(S.get(s.posts, "o49")).toBeDefined();
 });

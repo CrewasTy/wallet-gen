@@ -1,17 +1,28 @@
-// Kör posta kutusu. İçerik, isim, arkadaş listesi ya da gönderen bilgisi buraya hiç ulaşmaz.
+// Kör posta kutusu ve telefon rehberi. İçerik, isim, arkadaş listesi ya da gönderen bilgisi buraya hiç ulaşmaz.
+// Telefon numarasının kendisi değil, sunucu anahtarıyla alınmış özeti saklanır.
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { authMessage, b64, newId, random, sha256, unb64, utf8, verifyDetached } from "./crypto";
+import { authMessage, b64, isCard, newId, normalizePhone, random, sha256, unb64, utf8, verifyDetached } from "./crypto";
 
 const DAY = 86_400_000;
 const ENVELOPE_DAYS = 30;
 const IDLE_DAYS = 365;
 const TOKEN_GRACE_DAYS = 30;
 const MAX_ENVELOPE = 80 * 1024;
-const MAX_VAULT = 8 * 1024 * 1024 + 64;
+const MAX_VAULT = 32 * 1024 * 1024 + 64;
 const MAX_BLOB = 1024 * 1024 + 64;
 const MAX_INBOX_BYTES = 32 * 1024 * 1024;
 const MAX_BLOB_BYTES = Number(process.env.MAX_BLOB_BYTES ?? 5 * 1024 ** 3);
 const SKEW = 5 * 60_000;
+const CODE_TTL = 5 * 60_000;
+const CODE_WAIT = 60_000;
+const CODES_PER_DAY = 5;
+const CODE_TRIES = 5;
+const TICKET_TTL = 30 * 60_000;
+const FINDS_PER_DAY = 30;
+const NEVER = 9_999_999;
+
+export type SendSms = (phone: string, text: string) => Promise<void> | void;
 
 class HttpError extends Error {
   constructor(readonly status: number, message: string) {
@@ -41,6 +52,10 @@ export interface ServerOptions {
   /** IP başına dakikalık istek sınırı. */
   rateLimit?: number;
   web?: boolean;
+  /** Verilmezse kod istekleri "SMS ayarlı değil" hatası döner. */
+  sendSms?: SendSms;
+  /** Telefon özetlerinin anahtarı. Verilmezse üretilip veritabanında saklanır. */
+  pepper?: string;
 }
 
 export async function startServer(o: ServerOptions = {}) {
@@ -54,7 +69,22 @@ export async function startServer(o: ServerOptions = {}) {
     CREATE TABLE IF NOT EXISTS envelope (id INTEGER PRIMARY KEY AUTOINCREMENT, mb TEXT NOT NULL, day INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS envelope_mb ON envelope (mb, id);
     CREATE TABLE IF NOT EXISTS blob (id TEXT PRIMARY KEY, exp INTEGER NOT NULL, del TEXT NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS phone (hash TEXT PRIMARY KEY, mb TEXT NOT NULL UNIQUE, backup TEXT NOT NULL, card TEXT);
+    CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `);
+  db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('pepper', ?)").run(b64(random(32)));
+  const pepper = o.pepper || db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'pepper'").get()!.value;
+  const phoneHash = (phone: string) => createHmac("sha256", pepper).update(phone).digest("base64url");
+
+  // Onay kodları yalnızca bellekte durur.
+  const codes = new Map<string, { code: string; exp: number; tries: number; sent: number }>();
+  const tickets = new Map<string, { hash: string; exp: number }>();
+  let daily = new Map<string, number>();
+  const quota = (key: string, max: number, message: string) => {
+    const n = (daily.get(key) ?? 0) + 1;
+    if (n > max) throw new HttpError(429, message);
+    daily.set(key, n);
+  };
   // Zaman bilgisi kasıtlı olarak gün hassasiyetinde tutulur.
   const today = () => Math.floor(Date.now() / DAY);
 
@@ -66,6 +96,7 @@ export async function startServer(o: ServerOptions = {}) {
     for (const { id } of db.query<{ id: string }, [number]>("SELECT id FROM mailbox WHERE day < ?").all(d - IDLE_DAYS)) drop(id);
   });
   const drop = (id: string) => {
+    db.query("DELETE FROM phone WHERE mb = ?").run(id);
     db.query("DELETE FROM envelope WHERE mb = ?").run(id);
     db.query("DELETE FROM vault WHERE mb = ?").run(id);
     db.query("DELETE FROM token WHERE mb = ?").run(id);
@@ -83,6 +114,11 @@ export async function startServer(o: ServerOptions = {}) {
     setInterval(() => ((hits = new Map()), (salt = random(16))), 60_000),
     setInterval(() => ((oldNonces = nonces), (nonces = new Set())), 2 * SKEW),
     setInterval(sweep, 3_600_000),
+    setInterval(() => (daily = new Map()), DAY),
+    setInterval(() => {
+      const now = Date.now();
+      for (const m of [codes, tickets]) for (const [k, v] of m) if (v.exp < now) m.delete(k);
+    }, 60_000),
   ];
   const throttle = (req: Request, ip: string, cost: number) => {
     const addr = (o.trustProxy && req.headers.get("x-forwarded-for")?.split(",").pop()?.trim()) || ip;
@@ -97,6 +133,25 @@ export async function startServer(o: ServerOptions = {}) {
     const body = new Uint8Array(await req.arrayBuffer());
     if (body.length > max) throw new HttpError(413, "İçerik çok büyük.");
     return body;
+  };
+
+  const json = (body: Uint8Array): Record<string, unknown> => {
+    try {
+      const v = JSON.parse(new TextDecoder().decode(body));
+      if (v && typeof v === "object") return v;
+    } catch {}
+    throw new HttpError(400, "Geçersiz istek.");
+  };
+  const phoneOf = (v: unknown) => {
+    try {
+      return normalizePhone(String(v));
+    } catch (e) {
+      throw new HttpError(400, (e as Error).message);
+    }
+  };
+  const backupOf = (v: unknown) => {
+    if (typeof v !== "string" || !/^[\w-]{22}\.[\w-]{100,3000}$/.test(v)) throw new HttpError(400, "Geçersiz istek.");
+    return v;
   };
 
   /** İsteğin posta kutusu sahibinden geldiğini doğrular. */
@@ -141,12 +196,12 @@ export async function startServer(o: ServerOptions = {}) {
       case "POST /api/blob": {
         const days = Number(req.headers.get("x-days"));
         const del = req.headers.get("x-delete-hash") ?? "";
-        if (!Number.isInteger(days) || days < 1 || days > 30 || !/^[\w-]{43}$/.test(del)) throw new HttpError(400, "Geçersiz istek.");
+        if (!Number.isInteger(days) || days < 0 || days > 3650 || !/^[\w-]{43}$/.test(del)) throw new HttpError(400, "Geçersiz istek.");
         const data = await readBody(req, MAX_BLOB);
         const used = db.query<{ n: number }, []>("SELECT COALESCE(SUM(LENGTH(data)), 0) n FROM blob").get()!.n;
         if (used + data.length > MAX_BLOB_BYTES) throw new HttpError(507, "Sunucunun görsel alanı dolu.");
         const blob = newId();
-        db.query("INSERT INTO blob (id, exp, del, data) VALUES (?, ?, ?, ?)").run(blob, today() + days, del, data);
+        db.query("INSERT INTO blob (id, exp, del, data) VALUES (?, ?, ?, ?)").run(blob, days ? today() + days : NEVER, del, data);
         return Response.json({ id: blob });
       }
       case "GET /api/blob/:id": {
@@ -158,7 +213,96 @@ export async function startServer(o: ServerOptions = {}) {
         db.query("DELETE FROM blob WHERE id = ? AND del = ?").run(id, b64(sha256(utf8(req.headers.get("x-delete") ?? ""))));
         return Response.json({ ok: true });
 
+      case "PUT /api/blob/:id": {
+        const days = Number(req.headers.get("x-days"));
+        if (!Number.isInteger(days) || days < 0 || days > 3650) throw new HttpError(400, "Geçersiz istek.");
+        const { changes } = db.query("UPDATE blob SET exp = ? WHERE id = ? AND del = ?")
+          .run(days ? today() + days : NEVER, id, b64(sha256(utf8(req.headers.get("x-delete") ?? ""))));
+        if (!changes) throw new HttpError(404, "Görsel artık yok.");
+        return Response.json({ ok: true });
+      }
+
+      /* --- Telefon onayı --- */
+      case "POST /api/phone/start": {
+        const phone = phoneOf(json(await readBody(req, 1024)).phone);
+        if (!o.sendSms) throw new HttpError(503, "Bu sunucuda SMS gönderimi ayarlı değil.");
+        throttle(req, ip, 60);
+        const hash = phoneHash(phone);
+        const last = codes.get(hash);
+        if (last && Date.now() - last.sent < CODE_WAIT) throw new HttpError(429, "Yeni kod istemeden önce bir dakika bekle.");
+        quota(`sms.${hash}`, CODES_PER_DAY, "Bu numara için bugünlük kod sınırına ulaşıldı.");
+        const code = String(randomInt(1_000_000)).padStart(6, "0");
+        const now = Date.now();
+        codes.set(hash, { code, exp: now + CODE_TTL, tries: 0, sent: now });
+        try {
+          await o.sendSms(phone, `Perde onay kodun: ${code}. Bu kodu kimseyle paylaşma.`);
+        } catch {
+          codes.delete(hash);
+          throw new HttpError(502, "SMS gönderilemedi. Biraz sonra yeniden dene.");
+        }
+        return Response.json({ ok: true });
+      }
+      case "POST /api/phone/verify": {
+        const b = json(await readBody(req, 1024));
+        const hash = phoneHash(phoneOf(b.phone));
+        const c = codes.get(hash);
+        if (!c || c.exp < Date.now() || c.tries >= CODE_TRIES) throw new HttpError(400, "Kodun süresi doldu. Yeni kod iste.");
+        c.tries++;
+        const given = new TextEncoder().encode(String(b.code));
+        const real = new TextEncoder().encode(c.code);
+        if (given.length !== real.length || !timingSafeEqual(given, real)) throw new HttpError(400, "Kod yanlış.");
+        codes.delete(hash);
+        const ticket = b64(random(32));
+        tickets.set(ticket, { hash, exp: Date.now() + TICKET_TTL });
+        const row = db.query<{ backup: string }, [string]>("SELECT backup FROM phone WHERE hash = ?").get(hash);
+        return Response.json({ ticket, backup: row?.backup ?? null });
+      }
+
       /* --- Kutu sahibinin uçları --- */
+      case "PUT /api/phone": {
+        const body = await readBody(req, 8192);
+        const mb = auth(req, path, body);
+        const b = json(body);
+        const backup = backupOf(b.backup);
+        const t = tickets.get(String(b.ticket));
+        if (!t || t.exp < Date.now()) throw new HttpError(403, "Telefon onayının süresi doldu. Numaranı yeniden onayla.");
+        tickets.delete(String(b.ticket));
+        db.transaction(() => {
+          // Numara başka hesaptaysa bağ kopar; o hesabın içeriğine erişim vermez.
+          db.query("DELETE FROM phone WHERE hash = ? OR mb = ?").run(t.hash, mb);
+          db.query("INSERT INTO phone (hash, mb, backup, card) VALUES (?, ?, ?, NULL)").run(t.hash, mb, backup);
+          db.query("INSERT INTO mailbox (id, day) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day").run(mb, today());
+        })();
+        return Response.json({ ok: true });
+      }
+      case "PUT /api/phone/backup": {
+        const body = await readBody(req, 8192);
+        const mb = auth(req, path, body);
+        if (!db.query("UPDATE phone SET backup = ? WHERE mb = ?").run(backupOf(json(body).backup), mb).changes)
+          throw new HttpError(409, "Numaran bu hesaba bağlı değil. Önce numaranı onayla.");
+        return Response.json({ ok: true });
+      }
+      case "PUT /api/phone/card": {
+        const body = await readBody(req, 2048);
+        const mb = auth(req, path, body);
+        const { card } = json(body);
+        if (card !== null && (!isCard(card) || card.mb !== mb)) throw new HttpError(400, "Geçersiz istek.");
+        const value = isCard(card) ? JSON.stringify({ sign: card.sign, box: card.box, mb: card.mb, token: card.token }) : null;
+        db.query("UPDATE phone SET card = ? WHERE mb = ?").run(value, mb);
+        return Response.json({ ok: true });
+      }
+      case "POST /api/phone/find": {
+        const body = await readBody(req, 1024);
+        const mb = auth(req, path, body);
+        const phone = phoneOf(json(body).phone);
+        // Rehber taramasını önlemek için yalnızca numarası onaylı hesaplar, günde sınırlı sayıda arayabilir.
+        if (!db.query("SELECT 1 FROM phone WHERE mb = ?").get(mb)) throw new HttpError(403, "Önce kendi numaranı onayla.");
+        quota(`find.${mb}`, FINDS_PER_DAY, "Bugünlük arama sınırına ulaştın.");
+        const row = db.query<{ card: string | null }, [string]>("SELECT card FROM phone WHERE hash = ?").get(phoneHash(phone));
+        // Kayıtsız numara ile gizlenmiş numara aynı yanıtı alır.
+        if (!row?.card) throw new HttpError(404, "Bu numarayla bulunabilen biri yok.");
+        return Response.json({ card: JSON.parse(row.card) });
+      }
       case "PUT /api/mailbox": {
         const body = await readBody(req, 1024);
         const mb = auth(req, path, body);
@@ -167,10 +311,8 @@ export async function startServer(o: ServerOptions = {}) {
           hash = JSON.parse(new TextDecoder().decode(body)).tokenHash;
         } catch {}
         if (typeof hash !== "string" || !/^[\w-]{43}$/.test(hash)) throw new HttpError(400, "Geçersiz istek.");
-        // Yeni hesap açmak pahalı sayılır; toplu hesap üretimini yavaşlatır.
-        if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(mb)) throttle(req, ip, 30);
+        known(mb); // kutu yalnızca telefon onayıyla açılır
         db.transaction(() => {
-          db.query("INSERT INTO mailbox (id, day) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day").run(mb, today());
           // Eski anahtar kısa süre daha geçerli kalır: iki arkadaş aynı anda yenilerse birbirine ulaşabilsin.
           db.query("UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ?").run(today() + TOKEN_GRACE_DAYS, mb, hash);
           db.query("INSERT INTO token (mb, hash, exp) VALUES (?, ?, NULL) ON CONFLICT DO UPDATE SET exp = NULL").run(mb, hash);
@@ -274,11 +416,31 @@ async function buildWeb() {
   return new Map(out.outputs.map((f) => [`/${f.path.replace(/^\.?\//, "")}`, f as Blob]));
 }
 
+/** SMS sağlayıcısına (ya da ona çeviren küçük bir köprüye) JSON gönderir. */
+export const webhookSms = (url: string, token = ""): SendSms => async (to, text) => {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...(token && { authorization: `Bearer ${token}` }) },
+    body: JSON.stringify({ to, text }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) throw new Error(`SMS köprüsü ${res.status} döndü`);
+};
+
 if (import.meta.main) {
+  const { SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN, SMS_DEV } = process.env;
+  const sendSms = SMS_WEBHOOK_URL
+    ? webhookSms(SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN)
+    : SMS_DEV === "1"
+      ? (to: string, text: string) => console.log(`[geliştirme SMS'i] ${to}: ${text}`)
+      : undefined;
+  if (!sendSms) console.warn("Uyarı: SMS ayarlı değil, kimse kayıt olamaz. SMS_WEBHOOK_URL ver ya da denemek için `bun dev` kullan.");
   const s = await startServer({
     port: Number(process.env.PORT ?? 3000),
     hostname: process.env.HOST ?? "127.0.0.1",
     db: process.env.DB ?? "perde.sqlite",
+    sendSms,
+    pepper: process.env.PHONE_PEPPER,
     trustProxy: process.env.TRUST_PROXY === "1",
   });
   console.log(`Perde çalışıyor: ${s.url}`);

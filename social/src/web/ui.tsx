@@ -1,5 +1,6 @@
 import type { ComponentChildren } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { Client, type Ticket } from "../client";
 
 export const errorText = (e: unknown) =>
   e instanceof TypeError ? "Sunucuya ulaşılamadı. Bağlantını kontrol et." : e instanceof Error ? e.message : String(e);
@@ -95,14 +96,58 @@ export function ago(ts: number, now = Date.now()) {
   return rel.format(Math.round(m / 1440), "day");
 }
 export function left(exp: number, now = Date.now()) {
-  const h = Math.max(1, Math.round((exp - now) / 3_600_000));
-  return h < 36 ? `${h} saat sonra silinir` : `${Math.round(h / 24)} gün sonra silinir`;
+  if (exp === 0) return "silinene kadar durur";
+  const h = (exp - now) / 3_600_000;
+  if (h < 1.5) return `${Math.max(1, Math.round(h * 60))} dakika sonra silinir`;
+  return h < 36 ? `${Math.round(h)} saat sonra silinir` : `${Math.round(h / 24)} gün sonra silinir`;
 }
 
-export const Days = ({ value, onChange, label }: { value: number; onChange: (n: number) => void; label: string }) => (
-  <select aria-label={label} value={value} onChange={(e) => onChange(Number(e.currentTarget.value))}>
-    <option value={1}>1 gün kalsın</option>
-    <option value={7}>7 gün kalsın</option>
-    <option value={30}>30 gün kalsın</option>
+const LIFETIMES: [number, string][] = [
+  [1 / 24, "1 saat kalsın"], [1, "1 gün kalsın"], [7, "7 gün kalsın"], [30, "30 gün kalsın"], [365, "1 yıl kalsın"], [0, "Ben silene kadar kalsın"],
+];
+export const Days = ({ value, onChange, label, placeholder }: { value?: number; onChange: (n: number) => void; label: string; placeholder?: string }) => (
+  <select aria-label={label} value={value === undefined ? "" : String(value)} onChange={(e) => onChange(Number(e.currentTarget.value))}>
+    {placeholder && <option value="" disabled>{placeholder}</option>}
+    {LIFETIMES.map(([d, text]) => <option key={d} value={String(d)}>{text}</option>)}
   </select>
 );
+
+/** Numara ve SMS kodu adımları; hem kayıtta hem numara değiştirirken kullanılır. */
+export function PhoneSteps({ onTicket, onBack }: { onTicket: (t: Ticket) => void; onBack: () => void }) {
+  const [phone, setPhone] = useState("");
+  const [code, setCode] = useState("");
+  const [sent, setSent] = useState(false);
+  const t = useTask();
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void t.run(async () => {
+          if (sent) return onTicket(await Client.confirmCode(phone, code));
+          await Client.requestCode(phone);
+          setSent(true);
+        });
+      }}
+    >
+      {!sent && (
+        <label>
+          Telefon numaran
+          <input type="tel" autocomplete="tel" required placeholder="+90 532 123 45 67" value={phone} onInput={(e) => setPhone(e.currentTarget.value)} />
+          <small>Tek kullanımlık bir kod göndereceğiz. Sunucuda numaranın kendisi değil, özeti saklanır.</small>
+        </label>
+      )}
+      {sent && (
+        <label>
+          {phone} numarasına gelen kod
+          <input key="code" inputMode="numeric" autocomplete="one-time-code" required maxLength={6} autofocus value={code} onInput={(e) => setCode(e.currentTarget.value)} />
+        </label>
+      )}
+      <ErrorLine text={t.error} />
+      <div class="stack">
+        <button class="primary" disabled={t.busy}>{sent ? "Kodu onayla" : "Kod gönder"}</button>
+        {sent && <button type="button" class="quiet" onClick={() => (setSent(false), setCode(""))}>Numarayı düzelt ya da yeni kod iste</button>}
+        {!sent && <button type="button" class="quiet" onClick={onBack}>Geri dön</button>}
+      </div>
+    </form>
+  );
+}

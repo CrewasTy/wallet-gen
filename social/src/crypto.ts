@@ -70,9 +70,19 @@ export function deriveKeys(phrase: string): Keys {
   };
 }
 
+/** Numarayı +905321234567 biçimine getirir. Ülke kodu yazılmamış Türkiye cep numaralarını da tanır. */
+export function normalizePhone(raw: string): string {
+  let p = raw.replace(/[\s().-]/g, "");
+  if (p.startsWith("00")) p = `+${p.slice(2)}`;
+  else if (/^05\d{9}$/.test(p)) p = `+9${p}`;
+  else if (/^5\d{9}$/.test(p)) p = `+90${p}`;
+  if (!/^\+[1-9]\d{7,14}$/.test(p)) throw new Error("Telefon numarası geçersiz. Ülke koduyla yaz, örneğin +90 532 123 45 67.");
+  return p;
+}
+
 /* ---------- Dolgu: gerçek uzunluğu gizler ---------- */
 
-const BUCKETS = [1, 4, 16, 64, 256, 1024, 2048, 4096, 8192].map((k) => k * 1024);
+const BUCKETS = [1, 4, 16, 64, 256, 1024, 2048, 4096, 8192, 16384, 32768].map((k) => k * 1024);
 
 export function pad(data: Uint8Array): Uint8Array {
   const size = BUCKETS.find((b) => b >= data.length + 4);

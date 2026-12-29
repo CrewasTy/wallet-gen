@@ -1,14 +1,13 @@
 import { render } from "preact";
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
-import type { Client } from "../client";
-import { type Card, decodeInvite, encodeInvite, newId, safetyNumber } from "../crypto";
+import type { Client, Ticket } from "../client";
+import { type Card, decodeInvite, encodeInvite, lockWithPassword, newId, safetyNumber, unlockWithPassword } from "../crypto";
 import * as S from "../state";
-import { Gate, wipeDevice } from "./gate";
+import { Gate, PasswordField, deviceKey, saveDevice, wipeDevice } from "./gate";
 import { prepareImage } from "./image";
-import { Avatar, Confirm, CopyButton, Days, ErrorLine, Modal, ago, left, useTask } from "./ui";
+import { Avatar, Confirm, CopyButton, Days, ErrorLine, Modal, PhoneSteps, ago, left, useTask } from "./ui";
 
 const POLL = 4000;
-const IDLE_LOCK = 10 * 60_000;
 
 // Davet bağlantısını adres çubuğundan ve geçmişten hemen kaldır.
 let invite = "";
@@ -74,8 +73,11 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
     const loop = async () => {
-      if (Date.now() - last > IDLE_LOCK) return lock();
-      if (!document.hidden) await c.sync().catch(() => {});
+      if (Date.now() - last > c.state.privacy.lockMinutes * 60_000) return lock();
+      if (!document.hidden) {
+        await c.sync().catch(() => {});
+        if (document.hasFocus()) await c.active().catch(() => {});
+      }
       redraw((n) => n + 1); // göreli zamanlar
       if (!stop) timer = setTimeout(loop, POLL);
     };
@@ -136,7 +138,7 @@ function Feed(p: Props) {
       {!posts.length && (
         <div class="empty">
           <h2>{alone ? "Henüz kimse yok" : "Akış boş"}</h2>
-          <p>{alone ? "Perde'de arama ya da öneri yoktur. İnsanlar yalnızca senin gönderdiğin davetle gelir." : "Arkadaşların bir şey paylaşınca burada görünür."}</p>
+          <p>{alone ? "Bir davet bağlantısı gönder ya da numarasını bildiğin birini ekle." : "Arkadaşların bir şey paylaşınca burada görünür."}</p>
           {alone && <button type="button" class="primary" onClick={() => p.go("people")}>Birini davet et</button>}
         </div>
       )}
@@ -146,7 +148,7 @@ function Feed(p: Props) {
 
 function Composer({ c, s }: Props) {
   const [text, setText] = useState("");
-  const [days, setDays] = useState(7);
+  const [days, setDays] = useState(s.privacy.postDays);
   const [circle, setCircle] = useState("");
   const [img, setImg] = useState<Awaited<ReturnType<typeof prepareImage>>>();
   const file = useRef<HTMLInputElement>(null);
@@ -221,7 +223,7 @@ function PostView({ c, s, id, post }: Props & { id: string; post: S.Post }) {
           <strong>{name}</strong>
           <small>{ago(post.ts)} · {left(post.exp)}{mine && ` · ${post.audience ?? "Tüm arkadaşlar"} (${post.to?.length ?? 0})`}</small>
         </div>
-        {mine && <button type="button" class="quiet" onClick={() => setAsk(true)}>Sil</button>}
+        <button type="button" class="quiet" onClick={() => setAsk(true)}>{mine ? "Yönet" : "Kaldır"}</button>
       </header>
       {post.text && <p class="text">{post.text}</p>}
       {post.img && <Picture c={c} img={post.img} name={name} />}
@@ -232,17 +234,44 @@ function PostView({ c, s, id, post }: Props & { id: string; post: S.Post }) {
         </button>
       )}
       {[...threads].map(([peer, list]) => <Thread key={peer} c={c} s={s} id={id} peer={peer} list={list} mine={mine} />)}
-      {ask && (
+      {ask && mine && <ManagePost c={c} id={id} post={post} onClose={() => setAsk(false)} />}
+      {ask && !mine && (
         <Confirm
-          title="Paylaşım silinsin mi?" action="Sil" onClose={() => setAsk(false)}
-          body="Arkadaşlarının uygulamasından da kaldırılır. Daha önce ekran görüntüsü alan olduysa onu geri alamayız."
-          onConfirm={async () => {
-            await c.mutate((st, k) => S.deletePost(st, k, id));
-            if (post.img) await c.deleteImage(post.img);
-          }}
+          title="Paylaşım akışından kalksın mı?" action="Kaldır" onClose={() => setAsk(false)}
+          body={`Yalnızca senden kalkar, ${name} bunu öğrenmez.`}
+          onConfirm={() => c.mutate((st, k) => S.deletePost(st, k, id, false))}
         />
       )}
     </article>
+  );
+}
+
+function ManagePost({ c, id, post, onClose }: { c: Client; id: string; post: S.Post; onClose: () => void }) {
+  const t = useTask();
+  const run = async (fn: () => unknown) => (await t.run(fn)) && onClose();
+  const remove = (everyone: boolean) =>
+    run(async () => {
+      await c.mutate((st, k) => S.deletePost(st, k, id, everyone));
+      if (everyone && post.img) await c.deleteImage(post.img);
+    });
+  return (
+    <Modal title="Paylaşımı yönet" onClose={onClose}>
+      <label>
+        Ne kadar kalsın
+        <Days label="Ne kadar kalsın" placeholder={`Şu an: ${left(post.exp)}`} onChange={(d) => void run(async () => {
+          if (post.img) await c.setImageDays(post.img, d);
+          await c.mutate((st, k) => S.setPostDays(st, k, id, d));
+        })} />
+        <small>Yeni süre şimdi başlar ve gören herkes için geçerli olur.</small>
+      </label>
+      <p>Silersen, daha önce ekran görüntüsü alan olduysa onu geri alamayız.</p>
+      <ErrorLine text={t.error} />
+      <div class="stack">
+        <button type="button" class="danger" disabled={t.busy} onClick={() => remove(true)}>Herkesten sil</button>
+        <button type="button" disabled={t.busy} onClick={() => remove(false)}>Yalnızca benden sil</button>
+        <button type="button" class="quiet" onClick={onClose}>Vazgeç</button>
+      </div>
+    </Modal>
   );
 }
 
@@ -340,20 +369,25 @@ function Chat({ c, s, go, peer }: Props & { peer: string }) {
         <button type="button" onClick={() => go("chats")}>Mesajlara dön</button>
       </div>
     );
+  const seen = s.privacy.lastSeen ? S.get(s.seen, peer) : undefined;
+  const readTs = s.privacy.readReceipts ? (s.readBy[peer]?.ts ?? 0) : 0;
   const waiting = new Set(S.live(s.outbox).map(([, o]) => o.msg.id));
   return (
     <div class="chat">
       <header>
         <button type="button" class="quiet" onClick={() => go("chats")}>Geri</button>
-        <h1>{f.name}</h1>
-        <Days label="Yeni mesajlar ne kadar kalsın" value={s.ttl[peer]?.days ?? S.MAX_DAYS} onChange={(d) => void c.mutate((st) => S.setTtl(st, peer, d)).catch(() => {})} />
+        <div class="grow">
+          <h1>{f.name}</h1>
+          {seen && <small>Son görülme {ago(seen.u)}</small>}
+        </div>
+        <Days label="Yeni mesajlar ne kadar kalsın" value={s.ttl[peer]?.days ?? s.privacy.dmDays} onChange={(d) => void c.mutate((st) => S.setTtl(st, peer, d)).catch(() => {})} />
       </header>
       <div class="bubbles" role="log">
         {!list.length && <p class="meta">Yazdıklarını yalnızca {f.name} okuyabilir.</p>}
         {list.map(([id, d]) => (
           <div key={id} class={`bubble ${d.mine ? "mine" : ""}`}>
             <span class="text">{d.text}</span>
-            <small>{ago(d.ts)}{waiting.has(id) && " · gönderiliyor"}</small>
+            <small>{ago(d.ts)}{waiting.has(id) && " · gönderiliyor"}{d.mine && d.ts <= readTs && " · okundu"}</small>
           </div>
         ))}
         <div ref={end} />
@@ -424,16 +458,17 @@ function People({ c, s, go }: Props) {
           e.preventDefault();
           setDone("");
           void t.run(async () => {
-            const card: Card = decodeInvite(code);
+            const card: Card = /^[+\d\s().-]+$/.test(code) ? await c.findByPhone(code) : decodeInvite(code);
             const r = await c.mutate((st, k) => S.addByInvite(st, k, card));
             setDone(r === "accepted" ? "Artık arkadaşsınız." : "İstek gönderildi. Onaylanınca burada görünecek.");
             setCode("");
           });
         }}
       >
-        <h2>Davetin mi var?</h2>
+        <h2>Birini ekle</h2>
+        <p>Davet bağlantısını yapıştır ya da numarasını yaz. Numarayla yalnızca buna izin verenler bulunur.</p>
         <div class="inline">
-          <input aria-label="Davet bağlantısı" placeholder="Bağlantıyı buraya yapıştır" autocomplete="off" value={code} onInput={(e) => setCode(e.currentTarget.value)} />
+          <input aria-label="Davet bağlantısı ya da telefon numarası" placeholder="Bağlantı ya da +90 532 123 45 67" autocomplete="off" value={code} onInput={(e) => setCode(e.currentTarget.value)} />
           <button class="primary" disabled={!code.trim() || t.busy}>İstek gönder</button>
         </div>
         <ErrorLine text={t.error} />
@@ -496,7 +531,8 @@ function Friend({ c, s, go, id, onClose }: Props & { id: string; onClose: () => 
     );
   return (
     <Modal title={x.name} onClose={onClose}>
-      <p>Bu numarayı {x.name} ile yüz yüze ya da telefonda karşılaştırın. İkinizde de aynıysa araya giren kimse yoktur.</p>
+      {x.phone && <p><a href={`tel:${x.phone}`}>{x.phone}</a></p>}
+      <p>Bu güvenlik numarasını {x.name} ile yüz yüze ya da telefonda karşılaştırın. İkinizde de aynıysa araya giren kimse yoktur.</p>
       <p class="safety">{number}</p>
       <label class="check">
         <input type="checkbox" checked={x.verified === true} disabled={t.busy} onChange={(e) => {
@@ -554,8 +590,16 @@ function CircleEditor({ c, s, id, onClose }: { c: Client; s: S.State; id: string
 function Settings({ c, s, lock }: Props & { lock: () => void }) {
   const [name, setName] = useState(s.me.name);
   const [show, setShow] = useState(false);
-  const [ask, setAsk] = useState<"device" | "account">();
+  const [ask, setAsk] = useState<"device" | "account" | "phone" | "password">();
   const t = useTask();
+  const priv = useTask();
+  const save = (patch: Parameters<Client["setPrivacy"]>[0]) => void priv.run(() => c.setPrivacy(patch));
+  const toggle = (key: "findable" | "showPhone" | "lastSeen" | "readReceipts" | "requests", label: string, hint: string) => (
+    <label class="setting">
+      <input type="checkbox" checked={s.privacy[key]} disabled={priv.busy} onChange={(e) => save({ [key]: e.currentTarget.checked })} />
+      <span>{label}<small>{hint}</small></span>
+    </label>
+  );
   return (
     <>
       <h1>Ayarlar</h1>
@@ -568,14 +612,42 @@ function Settings({ c, s, lock }: Props & { lock: () => void }) {
         <div class="row"><button class="primary" disabled={t.busy || !name.trim() || name.trim() === s.me.name}>Adı kaydet</button></div>
       </form>
       <section class="panel">
+        <h2>Gizlilik</h2>
+        {toggle("findable", "Numaramı bilenler beni bulabilsin", "Kapalıyken seni yalnızca davet bağlantın olanlar ekleyebilir.")}
+        {toggle("showPhone", "Arkadaşlarım numaramı görsün", "Kapatırsan numaran arkadaşlarının uygulamasından kaldırılır.")}
+        {toggle("requests", "Yeni arkadaşlık isteği alayım", "Kapalıyken gelen yeni istekler sana hiç gösterilmez.")}
+        {toggle("lastSeen", "Son görülmem paylaşılsın", "Karşılıklıdır. Kapalıyken sen de kimseninkini göremezsin.")}
+        {toggle("readReceipts", "Okundu bilgisi gönderilsin", "Karşılıklıdır. Kapalıyken sen de göremezsin.")}
+        <ErrorLine text={priv.error} />
+      </section>
+      <section class="panel">
+        <h2>Silinme süreleri</h2>
+        <label>Yeni paylaşımlarım<Days label="Yeni paylaşımlarım" value={s.privacy.postDays} onChange={(d) => save({ postDays: d })} /></label>
+        <label>Yeni mesajlarım<Days label="Yeni mesajlarım" value={s.privacy.dmDays} onChange={(d) => save({ dmDays: d })} /></label>
+        <p class="meta">Bunlar başlangıç ayarıdır. Her paylaşımda ve sohbette ayrıca seçebilirsin.</p>
+      </section>
+      <section class="panel">
+        <h2>Telefon ve parola</h2>
+        <p>{s.me.phone || "Numara bağlı değil"}</p>
+        <div class="row">
+          <button type="button" onClick={() => setAsk("phone")}>Numarayı değiştir</button>
+          <button type="button" onClick={() => setAsk("password")}>Parolayı değiştir</button>
+        </div>
+      </section>
+      <section class="panel">
         <h2>Kurtarma ifadesi</h2>
-        <p>Başka bir cihazda giriş yapmak için bu 12 kelime gerekir. Kimseyle paylaşma.</p>
+        <p>Parolanı unutursan hesabını yalnızca bu 12 kelime açar. Kâğıda yaz, kimseyle paylaşma.</p>
         {show && <ol class="phrase">{c.phrase.split(" ").map((w) => <li key={w}>{w}</li>)}</ol>}
         <div class="row"><button type="button" onClick={() => setShow(!show)}>{show ? "Gizle" : "Göster"}</button></div>
       </section>
       <section class="panel">
         <h2>Bu cihaz</h2>
-        <p>10 dakika dokunmazsan Perde kendiliğinden kilitlenir.</p>
+        <label>
+          Dokunmazsam kilitlensin
+          <select value={String(s.privacy.lockMinutes)} onChange={(e) => save({ lockMinutes: Number(e.currentTarget.value) })}>
+            {[[1, "1 dakika sonra"], [5, "5 dakika sonra"], [10, "10 dakika sonra"], [60, "1 saat sonra"]].map(([v, l]) => <option key={v} value={String(v)}>{l}</option>)}
+          </select>
+        </label>
         <div class="row">
           <button type="button" onClick={lock}>Şimdi kilitle</button>
           <button type="button" onClick={() => setAsk("device")}>Hesabı bu cihazdan kaldır</button>
@@ -586,9 +658,11 @@ function Settings({ c, s, lock }: Props & { lock: () => void }) {
         <p>Sunucudaki kasan ve bekleyen mesajların silinir, arkadaşlarının uygulamasından da çıkarılırsın.</p>
         <div class="row"><button type="button" class="danger" onClick={() => setAsk("account")}>Hesabımı sil</button></div>
       </section>
+      {ask === "password" && <PasswordDialog c={c} onClose={() => setAsk(undefined)} />}
+      {ask === "phone" && <PhoneDialog c={c} onClose={() => setAsk(undefined)} />}
       {ask === "device" && (
         <Confirm title="Hesap bu cihazdan kaldırılsın mı?" action="Cihazdan kaldır" onClose={() => setAsk(undefined)}
-          body="Geri dönmek için 12 kelimelik kurtarma ifaden gerekir. Elinde yoksa önce onu yaz."
+          body="Geri dönmek için telefon numaran ve parolan ya da kurtarma ifaden gerekir."
           onConfirm={() => (wipeDevice(), lock())} />
       )}
       {ask === "account" && (
@@ -601,6 +675,73 @@ function Settings({ c, s, lock }: Props & { lock: () => void }) {
           }} />
       )}
     </>
+  );
+}
+
+/** Yanlış kişinin açık bırakılmış oturumda hesabı ele geçirmemesi için mevcut parola sorulur. */
+const checkPassword = (pw: string) =>
+  unlockWithPassword(deviceKey(), pw).catch(() => {
+    throw new Error("Mevcut parolan yanlış.");
+  });
+
+function CurrentPassword({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <label>
+      Mevcut parolan
+      <input type="password" autocomplete="current-password" required value={value} onInput={(e) => onChange(e.currentTarget.value)} />
+    </label>
+  );
+}
+
+function PasswordDialog({ c, onClose }: { c: Client; onClose: () => void }) {
+  const [old, setOld] = useState("");
+  const [pw, setPw] = useState("");
+  const t = useTask();
+  return (
+    <Modal title="Parolayı değiştir" onClose={onClose}>
+      <form onSubmit={async (e) => {
+        e.preventDefault();
+        const ok = await t.run(async () => {
+          await checkPassword(old);
+          saveDevice(await c.changePassword(pw));
+        });
+        if (ok) onClose();
+      }}>
+        <CurrentPassword value={old} onChange={setOld} />
+        <PasswordField label="Yeni parola" value={pw} onChange={setPw} />
+        <ErrorLine text={t.error} />
+        <div class="stack">
+          <button class="primary" disabled={t.busy}>Parolayı kaydet</button>
+          <button type="button" class="quiet" onClick={onClose}>Vazgeç</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function PhoneDialog({ c, onClose }: { c: Client; onClose: () => void }) {
+  const [ticket, setTicket] = useState<Ticket>();
+  const [pw, setPw] = useState("");
+  const t = useTask();
+  return (
+    <Modal title="Numarayı değiştir" onClose={onClose}>
+      {!ticket && <PhoneSteps onTicket={setTicket} onBack={onClose} />}
+      {ticket && (
+        <form onSubmit={async (e) => {
+          e.preventDefault();
+          const ok = await t.run(async () => {
+            await checkPassword(pw);
+            await c.changePhone(ticket, await lockWithPassword(c.phrase, pw));
+          });
+          if (ok) onClose();
+        }}>
+          {ticket.backup && <p class="note">Bu numara başka bir hesaba bağlı. Devam edersen o hesaptan ayrılıp buna bağlanır.</p>}
+          <CurrentPassword value={pw} onChange={setPw} />
+          <ErrorLine text={t.error} />
+          <button class="primary" disabled={t.busy}>Bu numarayı kullan</button>
+        </form>
+      )}
+    </Modal>
   );
 }
 

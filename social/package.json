@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "start": "bun src/server.ts",
-    "dev": "bun --watch src/server.ts",
+    "dev": "SMS_DEV=1 bun --watch src/server.ts",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },

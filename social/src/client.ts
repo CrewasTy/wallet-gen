@@ -1,15 +1,25 @@
 // Sunucuyla konuşan motor. Tarayıcı arayüzünden bağımsızdır, bu yüzden testlerde aynen çalışır.
 import {
-  type Keys, authMessage, b64, deriveKeys, fromUtf8, lock, newId, openSeal, random, seal, sha256, signDetached,
+  type Keys, authMessage, b64, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, newId, normalizePhone, openSeal, random, seal, sha256, signDetached,
   unb64, unlock, utf8,
 } from "./crypto";
-import { type ImageRef, type OutItem, type State, apply, get, live, merge, newState, prune, queue, friends } from "./state";
+import type { Card } from "./crypto";
+import { type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, get, live, merge, myCard, newState, prune, queue, friends, serialize, setPhone, setPrivacy, upgrade } from "./state";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
   }
 }
+
+/** Telefon onayının sonucu. `backup`, bu numaraya kayıtlı hesabın parolayla şifrelenmiş anahtarıdır. */
+export interface Ticket {
+  phone: string;
+  ticket: string;
+  backup: string | null;
+}
+
+const SEEN_EVERY = 15 * 60_000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -22,6 +32,8 @@ export class Client {
   jitter = 150;
   private version = 0;
   private registered = "";
+  private listed = "";
+  private seenAt = 0;
   private dirty = false;
   private closed = false;
   private chain: Promise<unknown> = Promise.resolve();
@@ -31,10 +43,23 @@ export class Client {
     this.keys = deriveKeys(phrase);
   }
 
-  static async create(phrase: string, name: string, origin = "") {
+  static async requestCode(phone: string, origin = "") {
+    await send(origin, "POST", "/api/phone/start", utf8(JSON.stringify({ phone: normalizePhone(phone) })));
+  }
+
+  static async confirmCode(rawPhone: string, code: string, origin = ""): Promise<Ticket> {
+    const phone = normalizePhone(rawPhone);
+    const res = await send(origin, "POST", "/api/phone/verify", utf8(JSON.stringify({ phone, code: code.trim() })));
+    return { phone, ...((await res.json()) as { ticket: string; backup: string | null }) };
+  }
+
+  /** `backup`: kurtarma ifadesinin parolayla şifrelenmiş hali; yeni cihazda telefonla girişi sağlar. */
+  static async create(phrase: string, name: string, t: Ticket, backup: string, privacy: Partial<Privacy> = {}, origin = "") {
     const c = new Client(phrase, origin);
-    c.state = newState(name);
+    c.state = newState(name, t.phone);
+    c.state.privacy = { ...c.state.privacy, ...privacy, u: Date.now() };
     c.dirty = true;
+    await c.bindPhone(t, backup);
     await c.exclusive(() => c.persist());
     return c;
   }
@@ -46,6 +71,42 @@ export class Client {
     c.state = remote;
     await c.sync();
     return c;
+  }
+
+  private bindPhone(t: Ticket, backup: string) {
+    return this.signed("PUT", "/api/phone", utf8(JSON.stringify({ ticket: t.ticket, backup })));
+  }
+
+  async changePhone(t: Ticket, backup: string) {
+    await this.bindPhone(t, backup);
+    this.listed = "";
+    await this.mutate((s) => setPhone(s, t.phone));
+  }
+
+  /** Parolayı değiştirir ve cihazda saklanacak yeni şifreli anahtarı döner. */
+  async changePassword(password: string): Promise<string> {
+    const backup = await lockWithPassword(this.phrase, password);
+    await this.signed("PUT", "/api/phone/backup", utf8(JSON.stringify({ backup })));
+    return backup;
+  }
+
+  setPrivacy(patch: Partial<Omit<Privacy, "u">>) {
+    return this.mutate((s) => setPrivacy(s, patch));
+  }
+
+  /** Numarasıyla bulunmaya izin vermiş kişinin kartını getirir. */
+  async findByPhone(phone: string): Promise<Card> {
+    const res = await this.signed("POST", "/api/phone/find", utf8(JSON.stringify({ phone: normalizePhone(phone) })));
+    const { card } = (await res.json()) as { card: unknown };
+    if (!isCard(card)) throw new Error("Sunucudan geçersiz yanıt geldi.");
+    return card;
+  }
+
+  /** Kullanıcı etkinken çağrılır; son görülmeyi en çok 15 dakikada bir bildirir. */
+  async active() {
+    if (!this.state.privacy.lastSeen || Date.now() - this.seenAt < SEEN_EVERY) return;
+    this.seenAt = Date.now();
+    await this.mutate(announceSeen);
   }
 
   close() {
@@ -151,11 +212,15 @@ export class Client {
 
   /* ---------- Görseller ---------- */
 
+  async setImageDays(ref: ImageRef, days: number) {
+    if (ref.del) await this.request("PUT", `/api/blob/${ref.id}`, undefined, { "x-delete": ref.del, "x-days": String(Math.ceil(days)) });
+  }
+
   async uploadImage(bytes: Uint8Array, w: number, h: number, days: number): Promise<ImageRef> {
     const key = random(32);
     const del = b64(random(16));
     const res = await this.request("POST", "/api/blob", lock(bytes, key), {
-      "x-days": String(days),
+      "x-days": String(Math.ceil(days)),
       "x-delete-hash": b64(sha256(utf8(del))),
     });
     return { id: ((await res.json()) as { id: string }).id, key: b64(key), w, h, del };
@@ -192,7 +257,7 @@ export class Client {
   private async fetchVault(): Promise<State | null> {
     try {
       const res = await this.signed("GET", "/api/vault");
-      const state = JSON.parse(fromUtf8(unlock(new Uint8Array(await res.arrayBuffer()), this.keys.vault))) as State;
+      const state = upgrade(JSON.parse(fromUtf8(unlock(new Uint8Array(await res.arrayBuffer()), this.keys.vault))));
       this.version = Number(res.headers.get("x-version"));
       return state;
     } catch (e) {
@@ -207,9 +272,16 @@ export class Client {
       await this.signed("PUT", "/api/mailbox", utf8(JSON.stringify({ tokenHash: b64(sha256(utf8(token))) })));
       this.registered = token;
     }
+    // Numarayla bulunma açıksa davet kartı rehberde durur, kapalıysa sunucudan silinir.
+    const list = this.state.privacy.findable ? this.state.token.v : "-";
+    if (this.listed !== list) {
+      const card = this.state.privacy.findable ? myCard(this.state, this.keys) : null;
+      await this.signed("PUT", "/api/phone/card", utf8(JSON.stringify({ card })));
+      this.listed = list;
+    }
     for (let attempt = 0; this.dirty; attempt++) {
       try {
-        const body = lock(utf8(JSON.stringify(this.state)), this.keys.vault);
+        const body = lock(utf8(serialize(this.state)), this.keys.vault);
         const res = await this.signed("PUT", "/api/vault", body, { "x-base": String(this.version) });
         this.version = ((await res.json()) as { version: number }).version;
         this.dirty = false;
@@ -235,14 +307,18 @@ export class Client {
     });
   }
 
-  private async request(method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
-    const res = await fetch(this.origin + path, {
-      method, headers, body: body as BodyInit | undefined, credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
-    });
-    if (!res.ok) {
-      const text = (await res.json().catch(() => null)) as { error?: string } | null;
-      throw new ApiError(res.status, text?.error ?? `Sunucu hatası (${res.status})`);
-    }
-    return res;
+  private request(method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
+    return send(this.origin, method, path, body, headers);
   }
+}
+
+async function send(origin: string, method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
+  const res = await fetch(origin + path, {
+    method, headers, body: body as BodyInit | undefined, credentials: "omit", cache: "no-store", referrerPolicy: "no-referrer",
+  });
+  if (!res.ok) {
+    const text = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new ApiError(res.status, text?.error ?? `Sunucu hatası (${res.status})`);
+  }
+  return res;
 }

@@ -3,12 +3,23 @@
 import { type Card, type Keys, type Message, b64, isCard, isToken, newId, random } from "./crypto";
 
 export const DAY = 86_400_000;
-export const MAX_DAYS = 30;
+/** İçeriğin ömrü, gün olarak. 0: kullanıcı silene kadar durur. */
+export const FOREVER = 0;
+const MAX_DAYS = 3650;
+/** Kasa bu boyutu aşarsa başkalarından gelen en eski içerik silinir. */
+const MAX_STATE = 30 * 1024 * 1024;
+const validDays = (d: unknown): d is number => typeof d === "number" && d >= 0 && d <= MAX_DAYS;
+const expiry = (from: number, days: number) => (days === FOREVER ? 0 : from + days * DAY);
+const expired = (exp: number, now: number) => exp !== 0 && exp <= now;
+const validExp = (e: unknown, now: number): e is number =>
+  typeof e === "number" && Number.isFinite(e) && e >= 0 && !expired(e, now);
 export const MAX_POST = 2000;
 export const MAX_TEXT = 4000;
 export const MAX_NAME = 40;
 const TOMB_DAYS = 90;
 const OUTBOX_DAYS = 14;
+/** Sunucu zarfı 30 gün tutar; bundan eskisi ancak yeniden oynatılmış olabilir. */
+const STALE_DAYS = 60;
 
 interface Rec {
   u: number;
@@ -22,6 +33,8 @@ export interface Contact extends Rec, Card {
   epoch: number;
   tokenTs: number;
   nameTs: number;
+  /** Yalnızca karşı taraf numarasını arkadaşlarına açtıysa. */
+  phone?: string;
   verified?: boolean;
 }
 export interface Circle extends Rec {
@@ -69,9 +82,30 @@ export interface OutItem extends Rec {
   msg: Pick<Message, "id" | "t" | "ts" | "b">;
 }
 
+export interface Privacy {
+  u: number;
+  /** Numaramı bilen beni bulabilsin mi. */
+  findable: boolean;
+  /** Arkadaşlarım numaramı görsün mü. */
+  showPhone: boolean;
+  /** Karşılıklıdır: kapalıysa başkalarınınki de görünmez. */
+  lastSeen: boolean;
+  readReceipts: boolean;
+  /** Yeni arkadaşlık isteği alınsın mı. */
+  requests: boolean;
+  lockMinutes: number;
+  postDays: number;
+  dmDays: number;
+}
+export const DEFAULT_PRIVACY: Privacy = {
+  u: 0, findable: false, showPhone: false, lastSeen: false, readReceipts: false, requests: true,
+  lockMinutes: 10, postDays: 7, dmDays: 30,
+};
+
 export interface State {
   v: 1;
-  me: { u: number; name: string };
+  me: { u: number; name: string; phone: string };
+  privacy: Privacy;
   token: { u: number; v: string };
   contacts: Record<string, Contact>;
   circles: Record<string, Circle>;
@@ -81,17 +115,28 @@ export interface State {
   dms: Record<string, Dm>;
   reads: Record<string, { u: number }>;
   ttl: Record<string, { u: number; days: number }>;
+  /** Kişinin son görülme anı. */
+  seen: Record<string, { u: number }>;
+  /** Kişinin okuduğu son mesajımızın zamanı. */
+  readBy: Record<string, { u: number; ts: number }>;
   outbox: Record<string, OutItem>;
 }
 
-const MAPS = ["contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "outbox"] as const;
+const MAPS = ["contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "outbox"] as const;
 
-export const newState = (name: string, now = Date.now()): State => ({
+export const newState = (name: string, phone = "", now = Date.now()): State => ({
   v: 1,
-  me: { u: now, name },
+  me: { u: now, name, phone },
+  privacy: { ...DEFAULT_PRIVACY },
   token: { u: now, v: b64(random(16)) },
-  contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, outbox: {},
+  contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {},
 });
+
+/** Eski sürümde kaydedilmiş kasalardaki eksik alanları tamamlar. */
+export const upgrade = (s: State): State => {
+  const base = newState(s.me.name, "", 0);
+  return { ...base, ...s, me: { ...base.me, ...s.me }, privacy: { ...base.privacy, ...s.privacy } };
+};
 
 export const live = <T extends { u: number }>(map: Record<string, T>): [string, T][] =>
   Object.entries(map).filter(([, r]) => !(r as Rec).del);
@@ -114,6 +159,7 @@ export function merge(a: State, b: State): State {
   const out: any = {
     v: 1,
     me: b.me.u > a.me.u ? b.me : a.me,
+    privacy: b.privacy.u > a.privacy.u ? b.privacy : a.privacy,
     token: b.token.u > a.token.u ? b.token : a.token,
   };
   for (const m of MAPS) {
@@ -136,8 +182,8 @@ export function prune(s: State, now = Date.now()): boolean {
     tomb(map, id, now);
     changed = true;
   };
-  for (const [id, p] of live(s.posts)) if (p.exp <= now) kill(s.posts, id);
-  for (const [id, d] of live(s.dms)) if (d.exp <= now) kill(s.dms, id);
+  for (const [id, p] of live(s.posts)) if (expired(p.exp, now)) kill(s.posts, id);
+  for (const [id, d] of live(s.dms)) if (expired(d.exp, now)) kill(s.dms, id);
   for (const m of ["replies", "reacts"] as const)
     for (const [id, r] of live<Reply | React>(s[m])) if (!get(s.posts, r.post)) kill(s[m], id);
   for (const [id, o] of live(s.outbox)) if (o.u < now - OUTBOX_DAYS * DAY) kill(s.outbox, id);
@@ -148,6 +194,24 @@ export function prune(s: State, now = Date.now()): boolean {
         changed = true;
       }
   return changed;
+}
+
+/** Kasayı metne çevirir; sınırı aşıyorsa başkalarından gelen en eski içerikten başlayarak yer açar. */
+export function serialize(s: State, max = MAX_STATE): string {
+  let json = JSON.stringify(s);
+  // UTF-8'de bir karakter en çok 3 bayttır; kısa metinde ayrıca saymaya gerek yok.
+  const size = () => (json.length * 3 <= max ? 0 : new TextEncoder().encode(json).length);
+  while (size() > max) {
+    const now = Date.now();
+    const old = [
+      ...live(s.posts).filter(([, p]) => !p.to).map(([id, p]) => ({ map: s.posts as Record<string, any>, id, ts: p.ts })),
+      ...live(s.dms).filter(([, d]) => !d.mine).map(([id, d]) => ({ map: s.dms as Record<string, any>, id, ts: d.ts })),
+    ].sort((a, b) => a.ts - b.ts);
+    if (!old.length) throw new Error("Hesap alanın doldu. Yer açmak için eski paylaşımlarını sil.");
+    for (const o of old.slice(0, Math.ceil(old.length / 5))) tomb(o.map, o.id, now);
+    json = JSON.stringify(s);
+  }
+  return json;
 }
 
 /* ---------- Yerel işlemler ---------- */
@@ -164,6 +228,10 @@ export function queue(s: State, card: Card, t: string, b: unknown, id = newId())
 }
 
 export const friends = (s: State) => live(s.contacts).filter(([, c]) => c.status === "active");
+
+/** Arkadaşlara gösterilen bilgiler. Numara yalnızca izin verildiyse eklenir. */
+const profile = (s: State) => ({ name: s.me.name, phone: s.privacy.showPhone ? s.me.phone : "" });
+const sharedPhone = (v: unknown) => (typeof v === "string" && /^\+[1-9]\d{7,14}$/.test(v) ? v : undefined);
 
 const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
@@ -187,7 +255,7 @@ export function accept(s: State, k: Keys, id: string) {
   const c = get(s.contacts, id);
   if (c?.status !== "incoming") return;
   s.contacts[id] = { ...c, u: tick(), status: "active" };
-  queue(s, c, "accept", { re: c.reqId, name: s.me.name, token: s.token.v });
+  queue(s, c, "accept", { re: c.reqId, ...profile(s), token: s.token.v });
 }
 
 export function rotateToken(s: State) {
@@ -231,21 +299,37 @@ export function addPost(s: State, k: Keys, o: { text: string; circle?: string; d
   const to = friends(s).filter(([id]) => !circle || circle.members.includes(id));
   const id = newId();
   const ts = tick();
-  const exp = ts + Math.min(o.days, MAX_DAYS) * DAY;
+  if (!validDays(o.days)) throw new Error("Geçersiz süre.");
+  const exp = expiry(ts, o.days);
   const img = o.img && { id: o.img.id, key: o.img.key, w: o.img.w, h: o.img.h };
   s.posts[id] = { u: ts, from: k.id, ts, text, exp, img: o.img, to: to.map(([f]) => f), audience: circle?.name };
   for (const [, c] of to) queue(s, c, "post", { text, exp, img }, id);
   return id;
 }
 
-export function deletePost(s: State, k: Keys, id: string) {
-  const p = get(s.posts, id);
-  if (!p || p.from !== k.id) return;
-  tomb(s.posts, id, tick());
+const tellAudience = (s: State, p: Post, t: string, b: unknown) => {
   for (const f of p.to ?? []) {
     const c = get(s.contacts, f);
-    if (c) queue(s, c, "delete", { id });
+    if (c) queue(s, c, t, b);
   }
+};
+
+/** Başkasının paylaşımı yalnızca bizden kalkar; kendi paylaşımımız istenirse herkesten. */
+export function deletePost(s: State, k: Keys, id: string, everyone: boolean) {
+  const p = get(s.posts, id);
+  if (!p) return;
+  tomb(s.posts, id, tick());
+  if (everyone && p.from === k.id) tellAudience(s, p, "delete", { id });
+}
+
+/** Paylaşımın kalan ömrünü şu andan başlayarak değiştirir. */
+export function setPostDays(s: State, k: Keys, id: string, days: number) {
+  const p = get(s.posts, id);
+  if (!p || p.from !== k.id || !validDays(days)) return;
+  const u = tick();
+  const exp = expiry(u, days);
+  s.posts[id] = { ...p, u, exp };
+  tellAudience(s, p, "expire", { id, exp });
 }
 
 export function toggleReact(s: State, k: Keys, postId: string) {
@@ -272,21 +356,47 @@ export function sendDm(s: State, peer: string, raw: string) {
   const text = clean(raw, MAX_TEXT);
   const c = get(s.contacts, peer);
   if (!text || c?.status !== "active") return;
-  const days = s.ttl[peer]?.days ?? MAX_DAYS;
+  const days = s.ttl[peer]?.days ?? s.privacy.dmDays;
   const id = queue(s, c, "dm", { text, days });
   const ts = tick();
-  s.dms[id] = { u: ts, peer, mine: true, ts, text, exp: ts + days * DAY };
+  s.dms[id] = { u: ts, peer, mine: true, ts, text, exp: expiry(ts, days) };
 }
 
 export function rename(s: State, raw: string) {
   const name = clean(raw, MAX_NAME);
   if (!name || name === s.me.name) return;
-  s.me = { u: tick(), name };
-  for (const [, c] of friends(s)) queue(s, c, "profile", { name });
+  s.me = { ...s.me, u: tick(), name };
+  broadcast(s, "profile", profile(s));
+}
+
+const broadcast = (s: State, t: string, b: unknown) => {
+  for (const [, c] of friends(s)) queue(s, c, t, b);
+};
+
+export function setPhone(s: State, phone: string) {
+  s.me = { ...s.me, u: tick(), phone };
+  if (s.privacy.showPhone) broadcast(s, "profile", profile(s));
+}
+
+export function setPrivacy(s: State, patch: Partial<Omit<Privacy, "u">>) {
+  const old = s.privacy;
+  s.privacy = { ...old, ...patch, u: tick() };
+  if (s.privacy.showPhone !== old.showPhone) broadcast(s, "profile", profile(s));
+  // Kapatınca arkadaşlardaki son bilgi de silinsin.
+  if (old.lastSeen && !s.privacy.lastSeen) broadcast(s, "seen", { on: false });
+}
+
+export function announceSeen(s: State) {
+  if (s.privacy.lastSeen) broadcast(s, "seen", { on: true });
 }
 
 export const setTtl = (s: State, peer: string, days: number) => void (s.ttl[peer] = { u: tick(), days });
-export const markRead = (s: State, peer: string) => void (s.reads[peer] = { u: tick() });
+export function markRead(s: State, peer: string) {
+  const last = live(s.dms).filter(([, d]) => d.peer === peer && !d.mine).sort((a, b) => b[1].u - a[1].u)[0];
+  s.reads[peer] = { u: tick() };
+  const c = get(s.contacts, peer);
+  if (last && c?.status === "active" && s.privacy.readReceipts) queue(s, c, "read", { id: last[0] });
+}
 export const setVerified = (s: State, id: string, verified: boolean) => {
   const c = get(s.contacts, id);
   if (c) s.contacts[id] = { ...c, u: tick(), verified };
@@ -303,7 +413,7 @@ export const deleteCircle = (s: State, id: string) => tomb(s.circles, id, tick()
 /** İmzası doğrulanmış bir mesajı uygular. Tanınmayan ya da izinsiz olan her şey yok sayılır. */
 export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   const { from, b } = m;
-  if (from === k.id) return;
+  if (from === k.id || m.ts < now - STALE_DAYS * DAY) return;
   const ts = Math.min(m.ts, now);
   const old = Object.hasOwn(s.contacts, from) ? s.contacts[from] : undefined;
   const c = old && !old.del ? old : undefined;
@@ -311,7 +421,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   if (m.t === "request") {
     if (!isCard(b.card) || b.card.sign !== from || (old && old.epoch >= m.ts)) return;
     // İptal edilmiş bir davetle gelen istekler görünmez.
-    if (!c && b.inv !== s.token.v) return;
+    if (!c && (b.inv !== s.token.v || !s.privacy.requests)) return;
     const { sign, box, mb, token } = b.card as Card;
     if (c && c.box !== box) return;
     s.contacts[from] = {
@@ -322,8 +432,9 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
       reqId: m.id, epoch: m.ts, tokenTs: m.ts, nameTs: m.ts,
       verified: c?.verified,
     };
+    if (c?.status === "pending") queue(s, s.contacts[from]!, "profile", profile(s));
     // Zaten arkadaşsak karşı taraf hesabını sıfırlamış olabilir; bekletmeden onayla.
-    if (c?.status === "active") queue(s, s.contacts[from]!, "accept", { re: m.id, name: s.me.name, token: s.token.v });
+    if (c?.status === "active") queue(s, s.contacts[from]!, "accept", { re: m.id, ...profile(s), token: s.token.v });
     return;
   }
 
@@ -332,10 +443,12 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
 
   if (m.t === "accept") {
     if (c.status !== "pending" || b.re !== c.reqId || !isToken(b.token)) return;
-    return put({
-      status: "active", name: clean(b.name, MAX_NAME) || "İsimsiz",
+    put({
+      phone: sharedPhone(b.phone), status: "active", name: clean(b.name, MAX_NAME) || "İsimsiz",
       token: b.token, epoch: m.ts, tokenTs: m.ts, nameTs: m.ts,
     });
+    if (s.privacy.showPhone) queue(s, s.contacts[from]!, "profile", profile(s));
+    return;
   }
   if (m.t === "token") {
     if (isToken(b.token) && m.ts > c.tokenTs) put({ token: b.token, tokenTs: m.ts });
@@ -351,19 +464,32 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   switch (m.t) {
     case "profile": {
       const name = clean(b.name, MAX_NAME);
-      if (name && m.ts > c.nameTs) put({ name, nameTs: m.ts });
+      if (name && m.ts > c.nameTs) put({ name, phone: sharedPhone(b.phone), nameTs: m.ts });
       return;
     }
     case "post": {
       const text = clean(b.text, MAX_POST);
       const img = isImage(b.img) ? { id: b.img.id, key: b.img.key, w: b.img.w, h: b.img.h } : undefined;
-      if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !(b.exp > now)) return;
-      s.posts[m.id] = { u: now, from, ts, text, img, exp: Math.min(b.exp, now + MAX_DAYS * DAY) };
+      if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !validExp(b.exp, now)) return;
+      s.posts[m.id] = { u: now, from, ts, text, img, exp: b.exp };
       return;
     }
     case "delete":
       if (typeof b.id === "string" && get(s.posts, b.id)?.from === from) tomb(s.posts, b.id, now);
       return;
+    case "expire": {
+      const p = typeof b.id === "string" ? get(s.posts, b.id) : undefined;
+      if (p?.from === from && validExp(b.exp, now)) s.posts[b.id] = { ...p, u: Math.max(now, p.u + 1), exp: b.exp };
+      return;
+    }
+    case "seen":
+      if ((s.seen[from]?.u ?? 0) < ts) s.seen[from] = b.on === true ? { u: ts } : ({ u: ts, del: true } as Rec);
+      return;
+    case "read": {
+      const d = typeof b.id === "string" ? get(s.dms, b.id) : undefined;
+      if (d?.mine && d.peer === from && (s.readBy[from]?.ts ?? 0) < d.ts) s.readBy[from] = { u: now, ts: d.ts };
+      return;
+    }
     case "react": {
       if (typeof b.post !== "string" || get(s.posts, b.post)?.from !== k.id) return;
       const key = `${b.post}.${from}`;
@@ -380,9 +506,10 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     }
     case "dm": {
       const text = clean(b.text, MAX_TEXT);
-      const days = typeof b.days === "number" && b.days > 0 ? Math.min(b.days, MAX_DAYS) : MAX_DAYS;
-      if (!text || Object.hasOwn(s.dms, m.id) || ts + days * DAY <= now) return;
-      s.dms[m.id] = { u: now, peer: from, mine: false, ts, text, exp: ts + days * DAY };
+      if (!text || !validDays(b.days) || Object.hasOwn(s.dms, m.id)) return;
+      const exp = expiry(ts, b.days);
+      if (expired(exp, now)) return;
+      s.dms[m.id] = { u: now, peer: from, mine: false, ts, text, exp };
       return;
     }
   }
