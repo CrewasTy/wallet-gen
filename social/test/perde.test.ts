@@ -5,7 +5,7 @@ import {
   seal, unlock, unlockWithPassword, utf8, newId,
 } from "../src/crypto";
 import * as S from "../src/state";
-import * as W from "../src/wallet";
+import * as G from "../src/groups";
 import { startServer } from "../src/server";
 
 const sms = new Map<string, string>();
@@ -384,54 +384,122 @@ test("numarasız hesap: 12 ya da 15 kelime, sonradan numara eklenebilir", async 
   }
 });
 
-test("cüzdan: adres MetaMask ile aynı, anahtar parolayla kilitli, sunucu yalnızca izinli çağrıları geçirir", async () => {
-  const mem = new Map<string, string>();
-  (globalThis as any).localStorage = {
-    getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v), removeItem: (k: string) => void mem.delete(k),
-  };
-  // Hardhat ve Foundry'nin herkesçe bilinen test ifadesi
-  const known = "test test test test test test test test test test test junk";
-  const vault = deriveKeys(createPhrase()).vault;
-  const view = await W.storeWallet(known, PASS, vault);
-  expect(view.address).toBe("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
-  expect([...mem.values()].join()).not.toContain("junk");
-  expect([...mem.values()].join()).not.toContain(view.address);
-  expect(W.loadView(vault)).toEqual(view);
-  await expect(W.openWallet("yanlış")).rejects.toThrow("yanlış");
-  (await W.relockWallet(PASS, "yeni parola 1"))();
-  expect(await W.openWallet("yeni parola 1")).toBe(known);
-  await expect(W.storeWallet("test test", PASS, vault)).rejects.toThrow("geçerli");
-  expect(W.show(1_500_000_000_000_000_000n)).toBe("1,5");
-  expect(W.show(1n)).toBe("<0,000001");
 
-  const calls: any[] = [];
-  const reply: Record<string, unknown> = {
-    eth_chainId: "0x539", eth_getBalance: "0xde0b6b3a7640000", eth_getTransactionCount: "0x0", eth_maxPriorityFeePerGas: "0x3b9aca00",
-    eth_getBlockByNumber: { baseFeePerGas: "0x3b9aca00" }, eth_estimateGas: "0x5208",
-  };
-  const node = Bun.serve({ port: 0, async fetch(r) {
-    const q = (await r.json()) as any;
-    calls.push(q);
-    return Response.json(q.method in reply ? { result: reply[q.method] } : { error: { message: "nonce too low" } });
-  } });
-  const s2 = await startServer({ web: false, rpc: { 1337: `http://127.0.0.1:${node.port}` } });
-  const net = new W.ChainClient(s2.url);
-  const [chain] = await net.chains();
-  const to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
-  await expect(net.prepare(chain!, view.address, to.replace("7099", "7098"), "1")).rejects.toThrow("geçersiz"); // sağlama toplamı bozuk
-  await expect(net.prepare(chain!, view.address, to, "1")).rejects.toThrow("ağ ücretine");
-  await expect(net.prepare(chain!, view.address, to, "2")).rejects.toThrow("yetersiz");
-  await expect(net.prepare(chain!, view.address, to, "1e3")).rejects.toThrow("sayı");
-  const d = await net.prepare(chain!, view.address, to, "0,25");
-  const log: W.SentTx[] = [];
-  await expect(net.send(d, view.address, "yeni parola 1", (t) => log.push(t))).rejects.toThrow("nonce too low");
-  expect(log.map((t) => t.status)).toEqual(["pending", "failed"]);
-  reply.eth_chainId = "0x1";
-  await expect(net.prepare(chain!, view.address, to, "0,25")).rejects.toThrow("yanlış ağa");
-  const bad = await fetch(`${s2.url}/api/rpc/1337`, { method: "POST", body: JSON.stringify({ method: "eth_accounts", params: [] }) });
-  expect(bad.status).toBe(400);
-  expect((await fetch(`${s2.url}/api/rpc/1`, { method: "POST", body: "{}" })).status).toBe(404);
-  expect(calls.some((c) => c.method === "eth_accounts")).toBe(false);
-  s2.stop();
-  node.stop(true);
+test("cüzdanla giriş: bağlama, giriş, ayırma; son giriş yolu kaldırılamaz", async () => {
+  const words = createPhrase(12);
+  expect(await Client.phraseByWallet(words, srv.url)).toBeNull();
+  const a = await Client.create(createPhrase(), "Cüzdanlı", null, "", {}, srv.url);
+  await a.linkWallet(words);
+  expect(await Client.phraseByWallet(words, srv.url)).toBe(a.phrase);
+  const b = await user("Başka");
+  await expect(b.linkWallet(words)).rejects.toThrow("başka bir hesaba");
+  await expect(a.unlinkWallet()).rejects.toThrow("telefon");
+  await a.changePhone(await confirm(nextPhone()), await backupOf(a.phrase));
+  await a.unlinkWallet();
+  expect(await Client.phraseByWallet(words, srv.url)).toBeNull();
+  await expect(a.unlinkPhone()).rejects.toThrow("cüzdanını");
+  await a.linkWallet(words);
+  await a.unlinkPhone();
+  expect(a.state.me.phone).toBe("");
+  await a.deleteAccount();
+  expect(await Client.phraseByWallet(words, srv.url)).toBeNull();
+  const dump = JSON.stringify(srv.db.query("SELECT * FROM locker").all());
+  expect(dump).not.toContain(words.split(" ")[0]!);
+});
+
+const make = (c: Client, rule: G.Rule, name = "Kulüp") => c.mutate((s, k) => G.createGroup(s, k, { name, about: "", rule }));
+const linkOf = (c: Client, id: string) => G.decodeGroupLink(`https://x/#grup=${G.groupLink(c.state, c.keys, id)}`);
+const ask = async (c: Client, t: ReturnType<typeof linkOf>) => c.mutate((s, k) => G.askToJoin(s, k, t));
+
+test("ücretsiz grup: arkadaş olmayanlar katılır, paylaşır, yanıtlar; çıkarılan göremez", async () => {
+  const [a, b, c, d] = [await user("Ada"), await user("Bora"), await user("Cem"), await user("Dış")];
+  const id = await make(a, { kind: "free" });
+  await ask(b, linkOf(a, id));
+  await ask(c, linkOf(a, id));
+  await settle(b, c, a);
+  expect(b.state.groups[id]!.status).toBe("member");
+  expect(b.state.groups[id]!.members.map((m) => m.name).sort()).toEqual(["Ada", "Bora", "Cem"]);
+
+  const post = await b.mutate((s, k) => S.addPost(s, k, { text: "gruba", group: id, days: 7 }));
+  await settle(a, b, c, d);
+  expect(texts(c)).toEqual(["gruba"]); // b ile c arkadaş değil
+  await c.mutate((s, k) => S.addGroupReply(s, k, post, "selam"));
+  await c.mutate((s, k) => S.toggleReact(s, k, post));
+  await settle(a, b, c);
+  for (const x of [a, b]) {
+    expect(S.live(x.state.replies).map(([, r]) => r.text)).toEqual(["selam"]);
+    expect(S.live(x.state.reacts)).toHaveLength(1);
+  }
+  // Teslim anahtarı yenilense de grup çalışır
+  await c.mutate((s) => S.rotateToken(s));
+  await settle(a, b, c);
+  expect(S.cardOf(b.state, c.keys.id)!.token).toBe(c.state.token.v);
+  await c.mutate((s) => S.rename(s, "Cemil"));
+  await settle(a, b, c);
+  expect(G.nameIn(b.state, id, c.keys.id)).toBe("Cemil");
+
+  const before = structuredClone(b.state.groups);
+  await a.mutate((s, k) => G.removeMember(s, k, id, b.keys.id));
+  await settle(a, b, c);
+  expect(b.state.groups[id]!.status).toBe("closed");
+  expect(texts(b)).toEqual([]);
+  expect(texts(c)).toEqual([]);
+  // Hileli istemci eski üyelikle yazarsa kimse görmez
+  b.state.groups = before;
+  await b.mutate((s, k) => S.addPost(s, k, { text: "sızdım", group: id, days: 7 }));
+  await a.mutate((s, k) => S.addPost(s, k, { text: "yalnızca üyeler", group: id, days: 7 }));
+  await settle(a, b, c);
+  expect(texts(c)).toEqual(["yalnızca üyeler"]);
+  expect(texts(b)).not.toContain("yalnızca üyeler");
+  await a.mutate((s, k) => G.leaveGroup(s, k, id));
+  await settle(a, c);
+  expect(c.state.groups[id]!.reason).toBe("gone");
+});
+
+test("davetli grup: davet edilen hemen girer, bağlantıyla gelen onay bekler", async () => {
+  const [a, b, c, d] = [await user("Ada"), await user("Bora"), await user("Cem"), await user("Dış")];
+  await befriend(a, b);
+  const id = await make(a, { kind: "invite" });
+  await a.mutate((s, k) => G.inviteToGroup(s, k, id, b.keys.id));
+  await ask(c, linkOf(a, id));
+  await ask(d, linkOf(a, id));
+  await settle(c, d, a, b);
+  expect(b.state.groups[id]!.status).toBe("invited");
+  expect(c.state.groups[id]!.status).toBe("asked");
+  await b.mutate((s, k) => G.answerInvite(s, k, id));
+  await a.mutate((s, k) => (G.approveJoin(s, k, id, c.keys.id), G.rejectJoin(s, id, d.keys.id)));
+  await settle(b, a, b, c, d);
+  expect([b, c, d].map((x) => x.state.groups[id]!.status)).toEqual(["member", "member", "closed"]);
+  // Üye olmayan, sahte üyelik listesi yayınlayamaz
+  const now = Date.now();
+  S.apply(b.state, b.keys, { id: newId(), t: "ginfo", ts: now, from: c.keys.id, to: b.keys.id, b: { g: id, rev: 99, name: "çalıntı", rule: { kind: "free" }, members: [] } });
+  expect(b.state.groups[id]!.name).toBe("Kulüp");
+});
+
+test("ücretli grup: ödemeden girilmez, aynı ödeme iki kez kullanılamaz", async () => {
+  const [a, b, c] = [await user("Ada"), await user("Bora"), await user("Cem")];
+  const price = { asset: "trx-nile/USDT", amount: "5000000", address: "T..." };
+  const id = await make(a, { kind: "paid", price });
+  await ask(b, linkOf(a, id));
+  await ask(c, linkOf(a, id));
+  await settle(b, c, a);
+  expect(b.state.groups[id]!).toMatchObject({ status: "offer", rule: { kind: "paid", price } });
+  expect(a.state.groups[id]!.members).toHaveLength(1);
+  const hash = "ab".repeat(32);
+  const sig = "x".repeat(87);
+  await b.mutate((s) => G.markPaid(s, id, hash, sig));
+  await settle(b, a);
+  await a.checkPayments(async () => null); // zincirde henüz yok
+  expect(a.state.groups[id]!.members).toHaveLength(1);
+  const seen: unknown[] = [];
+  await a.checkPayments(async (...args) => (seen.push(args), true));
+  expect(seen).toEqual([[price, hash, G.payText(id, b.keys.id, hash), sig]]);
+  await settle(a, b);
+  expect(b.state.groups[id]!.status).toBe("member");
+  expect(G.earnings(a.state, id)).toEqual([["trx-nile/USDT", 5000000n]]);
+  await c.mutate((s) => G.markPaid(s, id, hash, sig));
+  await settle(c, a);
+  await a.checkPayments(async () => true);
+  await settle(a, c);
+  expect(c.state.groups[id]!).toMatchObject({ status: "closed", reason: "pay" });
 });

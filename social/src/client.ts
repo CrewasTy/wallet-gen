@@ -3,8 +3,11 @@ import {
   type Keys, authMessage, b64, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, newId, normalizePhone, openSeal, random, seal, sha256, signDetached,
   unb64, unlock, utf8,
 } from "./crypto";
-import type { Card } from "./crypto";
-import { type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, get, live, merge, myCard, newState, prune, queue, friends, serialize, setPhone, setPrivacy, upgrade } from "./state";
+import { type Card, type Locker, lockerSeed, openLocker } from "./crypto";
+import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
+import { type ImageRef, cardOf, setLocker, type OutItem, type Privacy, type State, announceSeen, apply, get, live, merge, myCard, newState, prune, queue, friends, serialize, setPhone, setPrivacy, upgrade } from "./state";
+
+import type { Price } from "./wallet";
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -18,6 +21,8 @@ export interface Ticket {
   ticket: string;
   backup: string | null;
 }
+
+export type Verify = (price: Price, hash: string, text: string, sig: string) => Promise<boolean | null>;
 
 const SEEN_EVERY = 15 * 60_000;
 
@@ -51,6 +56,57 @@ export class Client {
     const phone = normalizePhone(rawPhone);
     const res = await send(origin, "POST", "/api/phone/verify", utf8(JSON.stringify({ phone, code: code.trim() })));
     return { phone, ...((await res.json()) as { ticket: string; backup: string | null }) };
+  }
+
+  /** Cüzdan kelimelerine bağlı hesabın anahtarını getirir; bağlı hesap yoksa null. */
+  static async phraseByWallet(words: string, origin = ""): Promise<string | null> {
+    const l = openLocker(lockerSeed(words));
+    try {
+      const res = await signedSend(l.sign, origin, "GET", "/api/locker");
+      return fromUtf8(unlock(new Uint8Array(await res.arrayBuffer()), l.key));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 404) return null;
+      throw e;
+    }
+  }
+
+  static async exists(phrase: string, origin = ""): Promise<boolean> {
+    return (await new Client(phrase, origin).fetchVault()) !== null;
+  }
+
+  /** Bundan sonra bu hesaba cüzdan kelimeleriyle de girilebilir. */
+  async linkWallet(words: string) {
+    const seed = lockerSeed(words);
+    if (this.state.locker.seed === seed) return;
+    if (await Client.phraseByWallet(words, this.origin)) throw new Error("Bu cüzdan başka bir hesaba bağlı.");
+    const l: Locker = openLocker(seed);
+    await signedSend(l.sign, this.origin, "PUT", "/api/locker", lock(utf8(this.phrase), l.key));
+    await this.dropLocker();
+    await this.mutate((s) => setLocker(s, seed));
+  }
+
+  private async dropLocker() {
+    if (this.state.locker.seed) await signedSend(openLocker(this.state.locker.seed).sign, this.origin, "DELETE", "/api/locker");
+  }
+
+  async unlinkWallet() {
+    if (!this.state.me.phone) throw new Error("Önce telefon numaranı bağla; yoksa hesabına giremezsin.");
+    await this.dropLocker();
+    await this.mutate((s) => setLocker(s, ""));
+  }
+
+  async unlinkPhone() {
+    if (!this.state.locker.seed) throw new Error("Önce cüzdanını bağla; yoksa hesabına giremezsin.");
+    await this.signed("DELETE", "/api/phone");
+    await this.mutate((s) => (setPhone(s, ""), setPrivacy(s, { findable: false, showPhone: false })));
+  }
+
+  /** Ücretli gruplarda gelen ödemeleri zincirden doğrular. */
+  async checkPayments(verify: Verify) {
+    for (const p of paymentsToCheck(this.state)) {
+      const ok = await verify(p.price, p.hash, p.text, p.sig).catch(() => null);
+      if (ok !== null || p.expired) await this.mutate((s, k) => applyVerdict(s, k, p.key, ok === true));
+    }
   }
 
   /** `t` yoksa hesap numarasız açılır. `backup`: kurtarma ifadesinin parolayla şifrelenmiş hali; yeni cihazda telefonla girişi sağlar. */
@@ -185,7 +241,7 @@ export class Client {
         [batch[i], batch[j]] = [batch[j]!, batch[i]!];
       }
       for (const [oid, item] of batch) {
-        const card = get(this.state.contacts, item.card.sign) ?? item.card;
+        const card = cardOf(this.state, item.card.sign) ?? item.card;
         try {
           await this.request("POST", `/api/send/${card.mb}`, seal(this.keys, card, item.msg), { "x-token": card.token });
           done.add(oid);
@@ -239,9 +295,11 @@ export class Client {
   async deleteAccount() {
     for (const [, p] of live(this.state.posts)) if (p.img?.del) await this.deleteImage(p.img);
     await this.mutate((s) => {
+      leaveAll(s);
       for (const [, c] of friends(s)) queue(s, c, "bye", {});
     });
     await this.flush();
+    await this.dropLocker();
     await this.signed("DELETE", "/api/account");
     this.close();
   }
@@ -298,18 +356,20 @@ export class Client {
   /* ---------- HTTP ---------- */
 
   private signed(method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
-    const ts = String(Date.now());
-    const nonce = newId();
-    const sig = signDetached(authMessage(method, path, ts, nonce, body ?? new Uint8Array()), this.keys.mailbox.secretKey);
-    return this.request(method, path, body, {
-      ...headers,
-      "x-key": b64(this.keys.mailbox.publicKey), "x-ts": ts, "x-nonce": nonce, "x-sig": b64(sig),
-    });
+    return signedSend(this.keys.mailbox, this.origin, method, path, body, headers);
   }
 
   private request(method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
     return send(this.origin, method, path, body, headers);
   }
+}
+
+type Pair = { publicKey: Uint8Array; secretKey: Uint8Array };
+function signedSend(pair: Pair, origin: string, method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
+  const ts = String(Date.now());
+  const nonce = newId();
+  const sig = signDetached(authMessage(method, path, ts, nonce, body ?? new Uint8Array()), pair.secretKey);
+  return send(origin, method, path, body, { ...headers, "x-key": b64(pair.publicKey), "x-ts": ts, "x-nonce": nonce, "x-sig": b64(sig) });
 }
 
 async function send(origin: string, method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {

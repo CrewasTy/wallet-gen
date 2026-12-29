@@ -151,3 +151,26 @@ export function PhoneSteps({ onTicket, onBack }: { onTicket: (t: Ticket) => void
     </form>
   );
 }
+
+const ICONS = {
+  home: "M4 11.5 12 5l8 6.5V20h-5.5v-5h-5v5H4z",
+  group: "M9 11a3.25 3.25 0 1 0 0-6.5A3.25 3.25 0 0 0 9 11zM2.75 19.5c.3-3.4 2.8-5.5 6.25-5.5s5.95 2.1 6.25 5.5M16 5a3 3 0 0 1 0 5.8M17.8 14.3c2 .7 3.2 2.5 3.45 5.2",
+  chat: "M4 5h16v11.5h-8.5L7 20v-3.5H4z",
+  wallet: "M4 7.5V18a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 18V9H5.5A1.5 1.5 0 0 1 4 7.5zm0 0A1.5 1.5 0 0 1 5.5 6H17v3M16 14.2h.5",
+  gear: "M4 7h9M17.5 7H20M4 17h2.5M11 17h9M15.25 9.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5zM8.75 19.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5z",
+  heart: "M12 19.5S4 15 4 9.3A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.3c0 5.7-8 10.2-8 10.2z",
+  more: "M6 12h.01M12 12h.01M18 12h.01",
+  image: "M4 5h16v14H4zM4 16l4.5-4.5 4 4 3-3L20 17M15.5 9h.01",
+  people: "M12 11.5a3.75 3.75 0 1 0 0-7.5 3.75 3.75 0 0 0 0 7.5zM4.5 20c.4-4 3.4-6 7.5-6s7.1 2 7.5 6",
+  back: "M14.5 5.5 8 12l6.5 6.5",
+} as const;
+export const Icon = ({ name }: { name: keyof typeof ICONS }) => (
+  <svg class={`icon icon-${name}`} viewBox="0 0 24 24" aria-hidden="true"><path d={ICONS[name]} /></svg>
+);
+export const Page = ({ title, children, onBack }: { title: string; children?: ComponentChildren; onBack?: () => void }) => (
+  <header class="page">
+    {onBack && <button type="button" class="round" aria-label="Geri" onClick={onBack}><Icon name="back" /></button>}
+    <h1>{title}</h1>
+    {children}
+  </header>
+);

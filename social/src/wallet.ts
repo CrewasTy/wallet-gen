@@ -1,47 +1,61 @@
-// Ethereum cüzdanı. Anahtar yalnızca bu cihazda, parolayla şifreli durur; sunucuya ya da kasaya hiç yazılmaz.
-import { formatEther, isAddress, keccak256, parseEther } from "viem";
-import { mnemonicToAccount } from "viem/accounts";
+// Çok paralı cüzdan. Anahtar yalnızca bu cihazda, parolayla şifreli durur; sunucuya ya da kasaya hiç yazılmaz.
+import { HDKey } from "@scure/bip32";
+import { mnemonicToSeedSync } from "@scure/bip39";
+import { bytesToHex } from "viem";
+import { privateKeyToAddress, publicKeyToAddress } from "viem/accounts";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { btc, btcAddress, btcFromPublic } from "./chains/btc";
+import { type AddressKey, type Addresses, type Asset, ASSETS, type ChainAdapter, type Kind, type Prepared, RpcError, caller, parseAmount } from "./chains/common";
+import { eth } from "./chains/eth";
+import { tron, tronAddress, tronFromPublic } from "./chains/tron";
 import {
-  type WordCount, createPhrase, fromUtf8, isPhrase, lock, lockWithPassword, normalizePhrase, unb64, b64, unlock,
+  fromUtf8, isPhrase, lock, lockWithPassword, normalizePhrase, sha256, unb64, b64, unlock,
   unlockWithPassword, utf8,
 } from "./crypto";
 
-export interface Chain {
-  id: number;
-  name: string;
-  symbol: string;
-  explorer?: string;
-  test: boolean;
+import { exact } from "./chains/common";
+export { type Asset, exact, nativeOf, parseAmount, show } from "./chains/common";
+
+/** Fiyat ya da ödeme hedefi. */
+export interface Price {
+  asset: string;
+  amount: string;
+  address: string;
 }
-/** Zincir kimlikleri istemcide sabittir: sunucu imzayı başka bir ağa kaydıramaz. */
-export const CHAINS: Chain[] = [
-  { id: 11155111, name: "Sepolia (test)", symbol: "SepoliaETH", explorer: "https://sepolia.etherscan.io", test: true },
-  { id: 1, name: "Ethereum", symbol: "ETH", explorer: "https://etherscan.io", test: false },
-  { id: 1337, name: "Yerel ağ (test)", symbol: "ETH", test: true },
-];
+export const assetById = (id: string) => ASSETS.find((a) => a.id === id);
+export const priceText = (p: Price) => {
+  const a = assetById(p.asset);
+  return a ? `${exact(BigInt(p.amount), a.decimals)} ${a.symbol}${a.net.test ? " (test)" : ""}` : "bilinmeyen para";
+};
+
+/* Ödeyen kişi, ödeyen adresin sahibi olduğunu imzayla kanıtlar: işlemler herkese açık olduğundan
+   başkasının işlem kodunu kopyalamak yetmemeli. */
+const proofHash = (text: string) => sha256(utf8(`perde-pay-v1\n${text}`));
+function provenAddress(a: Asset, text: string, sig: string): string {
+  const pub = secp256k1.recoverPublicKey(unb64(sig), proofHash(text), { prehash: false });
+  const point = secp256k1.Point.fromBytes(pub);
+  if (a.net.kind === "btc") return btcFromPublic(point.toBytes(true), a.net.test);
+  return a.net.kind === "trx" ? tronFromPublic(point.toBytes(false)) : publicKeyToAddress(bytesToHex(point.toBytes(false)));
+}
 
 export interface SentTx {
   hash: string;
-  chain: number;
+  asset: string;
   to: string;
   value: string;
   ts: number;
   status: "pending" | "ok" | "failed";
 }
 export interface WalletView {
-  address: `0x${string}`;
+  addresses: Addresses;
   txs: SentTx[];
 }
 export interface Draft {
-  chain: Chain;
-  to: `0x${string}`;
+  asset: Asset;
+  from: string;
+  to: string;
   value: bigint;
-  nonce: number;
-  gas: bigint;
-  maxFeePerGas: bigint;
-  maxPriorityFeePerGas: bigint;
-  /** En kötü durumda ödenecek ağ ücreti. */
-  maxFee: bigint;
+  prepared: Prepared;
 }
 
 /* ---------- Cihazda saklama ---------- */
@@ -61,7 +75,8 @@ export function loadView(vault: Uint8Array): WalletView | null {
   const s = read();
   if (!s) return null;
   try {
-    return JSON.parse(fromUtf8(unlock(unb64(s.view), vault)));
+    const view = JSON.parse(fromUtf8(unlock(unb64(s.view), vault)));
+    return view.addresses ? view : null; // eski sürümün kaydı: parolayla yenilenir
   } catch {
     return null;
   }
@@ -71,13 +86,32 @@ export function saveView(vault: Uint8Array, view: WalletView) {
   if (s) localStorage.setItem(STORE, JSON.stringify({ ...s, view: b64(lock(utf8(JSON.stringify(view)), vault)) }));
 }
 
-export const newWalletPhrase = (words: WordCount) => createPhrase(words);
-export const addressOf = (phrase: string) => mnemonicToAccount(normalizePhrase(phrase)).address;
+/** İşlemi, deponun son halinin üzerine ekler ya da günceller. */
+export function addTx(vault: Uint8Array, tx: SentTx): WalletView | null {
+  const now = loadView(vault);
+  if (!now) return null;
+  const next = { ...now, txs: [tx, ...now.txs.filter((x) => x.hash !== tx.hash)].sort((a, b) => b.ts - a.ts).slice(0, 100) };
+  saveView(vault, next);
+  return next;
+}
+
+/** BIP-44/84 yolları; aynı kelimeler MetaMask, TronLink ve Bitcoin cüzdanlarında aynı adresleri açar. */
+const PATHS: Record<AddressKey, string> = {
+  eth: "m/44'/60'/0'/0/0", btc: "m/84'/0'/0'/0/0", btcTest: "m/84'/1'/0'/0/0", trx: "m/44'/195'/0'/0/0",
+};
+function deriveKeys(phrase: string): Record<AddressKey, Uint8Array> {
+  const root = HDKey.fromMasterSeed(mnemonicToSeedSync(normalizePhrase(phrase)));
+  return Object.fromEntries(Object.entries(PATHS).map(([k, path]) => [k, root.derive(path).privateKey!])) as Record<AddressKey, Uint8Array>;
+}
+export function addressesOf(phrase: string): Addresses {
+  const k = deriveKeys(phrase);
+  return { eth: privateKeyToAddress(bytesToHex(k.eth)), btc: btcAddress(k.btc, false), btcTest: btcAddress(k.btcTest, true), trx: tronAddress(k.trx) };
+}
 
 export async function storeWallet(rawPhrase: string, password: string, vault: Uint8Array): Promise<WalletView> {
   if (!isPhrase(rawPhrase)) throw new Error("Bu kelimeler geçerli bir cüzdan ifadesi değil. Yazımı ve sırayı kontrol et.");
   const phrase = normalizePhrase(rawPhrase);
-  const view: WalletView = { address: addressOf(phrase), txs: [] };
+  const view: WalletView = { addresses: addressesOf(phrase), txs: [] };
   const key = await lockWithPassword(phrase, password);
   localStorage.setItem(STORE, JSON.stringify({ key, view: b64(lock(utf8(JSON.stringify(view)), vault)) }));
   return view;
@@ -98,93 +132,77 @@ export async function relockWallet(oldPassword: string, newPassword: string): Pr
 
 /* ---------- Ağ ---------- */
 
-export class RpcError extends Error {}
+const ADAPTERS: Record<Kind, ChainAdapter> = { eth, btc, trx: tron };
 
-export class ChainClient {
+export interface PayProof {
+  text: (hash: string) => string;
+  signed: (hash: string, sig: string) => Promise<void>;
+  rejected: () => Promise<void>;
+}
+
+export class WalletNet {
   constructor(private readonly origin = "") {}
+  private call = (a: Asset) => caller(a.net, this.origin);
 
-  /** Bu sunucunun bağlandığı ağlar. */
-  async chains(): Promise<Chain[]> {
-    const res = await fetch(`${this.origin}/api/chains`, { cache: "no-store", credentials: "omit" });
+  /** Bu sunucunun bağlandığı ağlardaki paralar. */
+  async assets(): Promise<Asset[]> {
+    const res = await fetch(`${this.origin}/api/nets`, { cache: "no-store", credentials: "omit" });
     if (!res.ok) throw new Error("Ağ listesi alınamadı.");
-    const ids = (await res.json()) as number[];
-    return CHAINS.filter((c) => ids.includes(c.id));
+    const ids = (await res.json()) as string[];
+    return ASSETS.filter((a) => ids.includes(a.net.id));
   }
 
-  private async rpc<T>(chain: Chain, method: string, params: unknown[]): Promise<T> {
-    // İstek kimliksizdir: sunucuya hangi hesabın hangi adrese baktığı söylenmez.
-    const res = await fetch(`${this.origin}/api/rpc/${chain.id}`, {
-      method: "POST", body: JSON.stringify({ method, params }), cache: "no-store", credentials: "omit", referrerPolicy: "no-referrer",
-    });
-    const body = (await res.json().catch(() => null)) as { result?: T; rpcError?: string; error?: string } | null;
-    if (body?.rpcError) throw new RpcError(body.rpcError);
-    if (!res.ok || !body || body.result === undefined) throw new Error(body?.error ?? "Ağa ulaşılamadı.");
-    return body.result;
-  }
+  balance = (a: Asset, view: WalletView) => ADAPTERS[a.net.kind].balance(this.call(a), a, view.addresses[a.net.address]);
 
-  balance = async (chain: Chain, address: string) => BigInt(await this.rpc<string>(chain, "eth_getBalance", [address, "latest"]));
-
-  async prepare(chain: Chain, from: string, rawTo: string, rawAmount: string): Promise<Draft> {
+  async prepare(a: Asset, view: WalletView, rawTo: string, rawAmount: string): Promise<Draft> {
     const to = rawTo.trim();
-    if (!isAddress(to)) throw new Error("Alıcı adresi geçersiz. Adresi eksiksiz kopyaladığından emin ol.");
+    const from = view.addresses[a.net.address];
+    const adapter = ADAPTERS[a.net.kind];
+    if (!adapter.isAddress(a.net, to)) throw new Error(`Bu geçerli bir ${a.net.name} adresi değil. Ağı ve adresi kontrol et.`);
     if (to.toLowerCase() === from.toLowerCase()) throw new Error("Bu senin kendi adresin.");
-    const amount = rawAmount.trim().replace(",", ".");
-    if (!/^\d+(\.\d{1,18})?$/.test(amount)) throw new Error("Tutarı sayı olarak yaz, örneğin 0,01.");
-    const value = parseEther(amount);
-    if (value <= 0n) throw new Error("Tutar sıfırdan büyük olmalı.");
-
-    const [id, balance, nonce, block, tip] = await Promise.all([
-      this.rpc<string>(chain, "eth_chainId", []),
-      this.balance(chain, from),
-      this.rpc<string>(chain, "eth_getTransactionCount", [from, "pending"]),
-      this.rpc<{ baseFeePerGas?: string }>(chain, "eth_getBlockByNumber", ["latest", false]),
-      this.rpc<string>(chain, "eth_maxPriorityFeePerGas", []).catch(() => "0x3b9aca00"),
-    ]);
-    if (Number(id) !== chain.id) throw new Error("Sunucu yanlış ağa bağlı. İşlem durduruldu.");
-    if (!block.baseFeePerGas) throw new Error("Bu ağ desteklenmiyor.");
-    if (balance < value) throw new Error(`Bakiyen yetersiz: ${show(balance)} ${chain.symbol}.`);
-    const hex = (n: bigint) => `0x${n.toString(16)}`;
-    const estimate = BigInt(await this.rpc<string>(chain, "eth_estimateGas", [{ from, to, value: hex(value) }]));
-    const gas = estimate === 21000n ? estimate : (estimate * 12n) / 10n;
-    const maxPriorityFeePerGas = BigInt(tip);
-    const maxFeePerGas = BigInt(block.baseFeePerGas) * 2n + maxPriorityFeePerGas;
-    const maxFee = gas * maxFeePerGas;
-    if (balance < value + maxFee) throw new Error(`Bakiyen tutara yetiyor ama ağ ücretine yetmiyor. Ücret en fazla ${show(maxFee)} ${chain.symbol}.`);
-    return { chain, to, value, nonce: Number(nonce), gas, maxFeePerGas, maxPriorityFeePerGas, maxFee };
+    if (a.token && to.toLowerCase() === a.token.toLowerCase()) throw new Error("Bu, paranın sözleşme adresi. Buraya gönderilen para kaybolur.");
+    const value = parseAmount(rawAmount, a.decimals);
+    const own = view.txs.filter((t) => t.status !== "failed").map((t) => t.hash);
+    return { asset: a, from, to, value, prepared: await adapter.prepare(this.call(a), a, from, to, value, own) };
   }
 
   /** İmzalar ve yayınlar. `record`, yayından önce çağrılır: bağlantı koparsa işlem kaybolmuş görünmesin. */
-  async send(d: Draft, from: string, password: string, record: (tx: SentTx) => void): Promise<SentTx> {
-    const account = mnemonicToAccount(await openWallet(password));
-    if (account.address !== from) throw new Error("Cüzdan anahtarı adresle eşleşmiyor.");
-    const raw = await account.signTransaction({
-      type: "eip1559", chainId: d.chain.id, to: d.to, value: d.value, nonce: d.nonce, gas: d.gas,
-      maxFeePerGas: d.maxFeePerGas, maxPriorityFeePerGas: d.maxPriorityFeePerGas,
-    });
-    const tx: SentTx = { hash: keccak256(raw), chain: d.chain.id, to: d.to, value: d.value.toString(), ts: Date.now(), status: "pending" };
+  async send(d: Draft, password: string, record: (tx: SentTx) => void, proof?: PayProof): Promise<SentTx> {
+    const { net } = d.asset;
+    const key = deriveKeys(await openWallet(password))[net.address];
+    const { hash, raw } = await d.prepared.sign(key);
+    // Kanıt yayından önce kaydedilir; para gidip de karşılığının kaybolması engellenir.
+    if (proof) await proof.signed(hash, b64(secp256k1.sign(proofHash(proof.text(hash)), key, { prehash: false, format: "recovered" })));
+    const tx: SentTx = { hash, asset: d.asset.id, to: d.to, value: d.value.toString(), ts: Date.now(), status: "pending" };
     record(tx);
     try {
-      await this.rpc(d.chain, "eth_sendRawTransaction", [raw]);
+      await ADAPTERS[net.kind].broadcast(this.call(d.asset), raw);
     } catch (e) {
       if (!(e instanceof RpcError)) throw new Error("Bağlantı koptu. İşlem gitmiş olabilir; yeniden göndermeden önce listeden durumunu izle.");
       record({ ...tx, status: "failed" });
+      await proof?.rejected();
       throw new Error(`Ağ işlemi reddetti: ${e.message}`);
     }
     return tx;
   }
 
+  /** Ödeme zincirde kesinleşmiş, doğru adrese, yeterli tutarda ve kanıtı sunan kişiden mi? Beklemedeyse null. */
+  async verify(p: Price, hash: string, text: string, sig: string): Promise<boolean | null> {
+    const a = assetById(p.asset);
+    if (!a) return false;
+    const r = await ADAPTERS[a.net.kind].payment(this.call(a), a, hash, p.address);
+    if (r === null) return null;
+    if (r === "failed" || r.value < BigInt(p.amount)) return false;
+    try {
+      return provenAddress(a, text, sig).toLowerCase() === r.from.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+
   /** Bekleyen işlemin sonucu; henüz bloğa girmediyse null. */
   async status(tx: SentTx): Promise<"ok" | "failed" | null> {
-    const chain = CHAINS.find((c) => c.id === tx.chain);
-    if (!chain) return null;
-    const r = await this.rpc<{ status: string } | null>(chain, "eth_getTransactionReceipt", [tx.hash]);
-    return r && (r.status === "0x1" ? "ok" : "failed");
+    const a = ASSETS.find((x) => x.id === tx.asset);
+    return a ? ADAPTERS[a.net.kind].status(this.call(a), tx.hash, tx.ts) : null;
   }
-}
-
-export function show(wei: bigint): string {
-  const [int = "0", frac = ""] = formatEther(wei).split(".");
-  const cut = frac.slice(0, 6).replace(/0+$/, "");
-  if (int === "0" && !cut && wei > 0n) return "<0,000001";
-  return cut ? `${int},${cut}` : int;
 }

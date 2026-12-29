@@ -1,6 +1,6 @@
 // Önizleme için sunucunun bellek içi taklidi. Uygulama kodu aynen çalışır, yalnızca `fetch` buraya gelir.
-import { keccak256, parseTransaction, recoverTransactionAddress } from "viem";
 import { b64, newId } from "../src/crypto";
+import { DEMO_NETS, demoNode } from "./nodes";
 
 interface Box {
   vault?: Uint8Array;
@@ -11,10 +11,7 @@ const boxes = new Map<string, Box>();
 const blobs = new Map<string, Uint8Array>();
 const phones = new Map<string, { mb: string; backup: string; card: unknown }>();
 const tickets = new Map<string, string>();
-const balances = new Map<string, bigint>();
-const mined = new Map<string, number>();
-const nonces = new Map<string, number>();
-const START = 1_250_000_000_000_000_000n;
+const lockers = new Map<string, Uint8Array>();
 let seq = 0;
 
 const ok = (v: unknown = { ok: true }) => Response.json(v);
@@ -28,7 +25,7 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
   const mb = h.get("x-key") ?? "";
   const id = path.split("/")[3] ?? "";
   const box = boxes.get(mb);
-  const route = `${init.method ?? "GET"} ${path.replace(/^(\/api\/(?:send|blob|rpc))\/.+$/, "$1/:id")}`;
+  const route = `${init.method ?? "GET"} ${path.replace(/^(\/api\/(?:send|blob|net))\/.+$/, "$1/:id")}`;
 
   switch (route) {
     case "PUT /api/mailbox":
@@ -94,42 +91,24 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       const card = phones.get(JSON.parse(text()).phone)?.card;
       return card ? ok({ card }) : fail(404, "Bu numarayla bulunabilen biri yok.");
     }
-    case "GET /api/chains":
-      return ok([11155111]);
-    case "POST /api/rpc/:id":
-      return rpc(JSON.parse(text()));
+    case "DELETE /api/phone":
+      for (const [p, v] of phones) if (v.mb === mb) phones.delete(p);
+      return ok();
+    case "GET /api/locker":
+      return lockers.has(mb) ? new Response(lockers.get(mb) as BodyInit) : fail(404, "Bu cüzdana bağlı hesap yok.");
+    case "PUT /api/locker":
+      lockers.set(mb, body as Uint8Array);
+      return ok();
+    case "DELETE /api/locker":
+      lockers.delete(mb);
+      return ok();
+    case "GET /api/nets":
+      return ok(DEMO_NETS);
+    case "POST /api/net/:id": {
+      const { method, params } = JSON.parse(text());
+      const result = await demoNode(id, method, params);
+      return result === undefined ? fail(400, "Geçersiz istek.") : ok({ result });
+    }
   }
   return fail(404, "Böyle bir uç yok.");
-}
-
-async function rpc({ method, params }: { method: string; params: any[] }): Promise<Response> {
-  const hex = (n: bigint | number) => `0x${n.toString(16)}`;
-  const who = String(params[0]).toLowerCase();
-  switch (method) {
-    case "eth_chainId":
-      return ok({ result: hex(11155111) });
-    case "eth_getBalance":
-      return ok({ result: hex(balances.get(who) ?? START) });
-    case "eth_getTransactionCount":
-      return ok({ result: hex(nonces.get(who) ?? 0) });
-    case "eth_getBlockByNumber":
-      return ok({ result: { baseFeePerGas: hex(2_000_000_000) } });
-    case "eth_maxPriorityFeePerGas":
-      return ok({ result: hex(1_000_000_000) });
-    case "eth_estimateGas":
-      return ok({ result: hex(21000) });
-    case "eth_sendRawTransaction": {
-      const raw = params[0];
-      const from = (await recoverTransactionAddress({ serializedTransaction: raw })).toLowerCase();
-      balances.set(from, (balances.get(from) ?? START) - (parseTransaction(raw).value ?? 0n) - 21000n * 3_000_000_000n);
-      nonces.set(from, (nonces.get(from) ?? 0) + 1);
-      mined.set(keccak256(raw), Date.now() + 6000);
-      return ok({ result: keccak256(raw) });
-    }
-    case "eth_getTransactionReceipt": {
-      const at = mined.get(params[0]);
-      return ok({ result: at && at < Date.now() ? { status: "0x1" } : null });
-    }
-  }
-  return fail(400, "Geçersiz istek.");
 }

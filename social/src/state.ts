@@ -1,5 +1,6 @@
 // Hesabın tüm durumu: cihazda bellekte, sunucuda yalnızca şifreli kasa olarak durur.
 // Her kayıt "son yazan kazanır" ile birleşir; böylece aynı hesap birden çok cihazda çalışır.
+import { type Group, type Join, applyGroup, memberOf, peersOf } from "./groups";
 import { type Card, type Keys, type Message, b64, isCard, isToken, newId, random } from "./crypto";
 
 export const DAY = 86_400_000;
@@ -11,7 +12,7 @@ const MAX_STATE = 30 * 1024 * 1024;
 const validDays = (d: unknown): d is number => typeof d === "number" && d >= 0 && d <= MAX_DAYS;
 const expiry = (from: number, days: number) => (days === FOREVER ? 0 : from + days * DAY);
 const expired = (exp: number, now: number) => exp !== 0 && exp <= now;
-const validExp = (e: unknown, now: number): e is number =>
+export const validExp = (e: unknown, now: number): e is number =>
   typeof e === "number" && Number.isFinite(e) && e >= 0 && !expired(e, now);
 export const MAX_POST = 2000;
 export const MAX_TEXT = 4000;
@@ -57,6 +58,7 @@ export interface Post extends Rec {
   /** Yalnızca kendi paylaşımlarımızda. */
   to?: string[];
   audience?: string;
+  group?: string;
 }
 export interface Reply extends Rec {
   post: string;
@@ -64,6 +66,8 @@ export interface Reply extends Rec {
   mine: boolean;
   ts: number;
   text: string;
+  /** Grup yanıtları tüm üyelere açıktır; diğerleri yalnızca iki kişi arasındadır. */
+  group?: string;
 }
 export interface React extends Rec {
   post: string;
@@ -120,16 +124,26 @@ export interface State {
   /** Kişinin okuduğu son mesajımızın zamanı. */
   readBy: Record<string, { u: number; ts: number }>;
   outbox: Record<string, OutItem>;
+  groups: Record<string, Group>;
+  /** Sahibi olduğumuz gruplara katılım istekleri; anahtar `grup.kişi`. */
+  joins: Record<string, Join>;
+  /** Arkadaş olmayan grup üyelerinin yenilenmiş teslim anahtarları. */
+  peers: Record<string, { u: number; token: string }>;
+  /** Bir ödemenin iki kez kullanılmasını engeller. */
+  paid: Record<string, { u: number; group: string; from: string; asset: string; amount: string }>;
+  /** Cüzdanla giriş bağlıysa anahtarı. */
+  locker: { u: number; seed: string };
 }
 
-const MAPS = ["contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "outbox"] as const;
+const MAPS = ["contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "outbox"] as const;
 
 export const newState = (name: string, phone = "", now = Date.now()): State => ({
   v: 1,
   me: { u: now, name, phone },
   privacy: { ...DEFAULT_PRIVACY },
   token: { u: now, v: b64(random(16)) },
-  contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {},
+  contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {}, groups: {}, joins: {}, peers: {}, paid: {},
+  locker: { u: now, seed: "" },
 });
 
 /** Eski sürümde kaydedilmiş kasalardaki eksik alanları tamamlar. */
@@ -144,7 +158,7 @@ export const get = <T extends Rec>(map: Record<string, T>, id: string): T | unde
   const r = Object.hasOwn(map, id) ? map[id] : undefined;
   return r && !r.del ? r : undefined;
 };
-const tomb = (map: Record<string, any>, id: string, now: number, extra = {}) => {
+export const tomb = (map: Record<string, any>, id: string, now: number, extra = {}) => {
   map[id] = { u: Math.max(now, (map[id]?.u ?? 0) + 1), del: true, ...extra };
 };
 
@@ -160,6 +174,7 @@ export function merge(a: State, b: State): State {
     v: 1,
     me: b.me.u > a.me.u ? b.me : a.me,
     privacy: b.privacy.u > a.privacy.u ? b.privacy : a.privacy,
+    locker: b.locker.u > a.locker.u ? b.locker : a.locker,
     token: b.token.u > a.token.u ? b.token : a.token,
   };
   for (const m of MAPS) {
@@ -218,7 +233,7 @@ export function serialize(s: State, max = MAX_STATE): string {
 
 let lastTs = 0;
 /** Aynı milisaniyedeki mesajlar da sıralı kalsın. */
-const tick = () => (lastTs = Math.max(Date.now(), lastTs + 1));
+export const tick = () => (lastTs = Math.max(Date.now(), lastTs + 1));
 
 export function queue(s: State, card: Card, t: string, b: unknown, id = newId()): string {
   const ts = tick();
@@ -227,13 +242,23 @@ export function queue(s: State, card: Card, t: string, b: unknown, id = newId())
   return id;
 }
 
+/** Kişinin bilinen en yeni teslim bilgisi: arkadaş ya da ortak grup üyesi. */
+export function cardOf(s: State, id: string): Card | undefined {
+  const c = get(s.contacts, id);
+  if (c) return c;
+  const m = peersOf(s).get(id);
+  return m && { ...m, token: get(s.peers, id)?.token ?? m.token };
+}
+
+export const setLocker = (s: State, seed: string) => void (s.locker = { u: tick(), seed });
+
 export const friends = (s: State) => live(s.contacts).filter(([, c]) => c.status === "active");
 
 /** Arkadaşlara gösterilen bilgiler. Numara yalnızca izin verildiyse eklenir. */
 const profile = (s: State) => ({ name: s.me.name, phone: s.privacy.showPhone ? s.me.phone : "" });
 const sharedPhone = (v: unknown) => (typeof v === "string" && /^\+[1-9]\d{7,14}$/.test(v) ? v : undefined);
 
-const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
 export function addByInvite(s: State, k: Keys, card: Card): "requested" | "accepted" {
   if (card.sign === k.id) throw new Error("Bu senin kendi davet kodun.");
@@ -258,18 +283,20 @@ export function accept(s: State, k: Keys, id: string) {
   queue(s, c, "accept", { re: c.reqId, ...profile(s), token: s.token.v });
 }
 
-export function rotateToken(s: State) {
+export const rotateToken = (s: State) => rotate(s);
+function rotate(s: State, except?: string) {
   s.token = { u: tick(), v: b64(random(16)) };
   for (const [, c] of live(s.contacts)) if (c.status !== "incoming") queue(s, c, "token", { token: s.token.v });
+  for (const id of peersOf(s).keys()) if (id !== except && !get(s.contacts, id)) queue(s, cardOf(s, id)!, "token", { token: s.token.v });
 }
 
 function forget(s: State, id: string, now: number) {
   tomb(s.contacts, id, now, { epoch: s.contacts[id]?.epoch ?? 0 });
   for (const [cid, c] of live(s.circles))
     if (c.members.includes(id)) s.circles[cid] = { ...c, u: now, members: c.members.filter((m) => m !== id) };
-  for (const [pid, p] of live(s.posts)) if (p.from === id) tomb(s.posts, pid, now);
+  for (const [pid, p] of live(s.posts)) if (p.from === id && !p.group) tomb(s.posts, pid, now);
   for (const [did, d] of live(s.dms)) if (d.peer === id) tomb(s.dms, did, now);
-  for (const [rid, r] of live(s.replies)) if (r.peer === id) tomb(s.replies, rid, now);
+  for (const [rid, r] of live(s.replies)) if (r.peer === id && !r.group) tomb(s.replies, rid, now);
   for (const [rid, r] of live(s.reacts)) if (r.from === id) tomb(s.reacts, rid, now);
   for (const [oid, o] of live(s.outbox)) if (o.card.sign === id) tomb(s.outbox, oid, now);
 }
@@ -282,7 +309,7 @@ export function removeContact(s: State, id: string) {
     // Bizden ona gitmiş paylaşımların kopyaları da silinsin.
     forget(s, id, tick());
     queue(s, c, "bye", {});
-    rotateToken(s);
+    rotate(s, id);
   } else {
     forget(s, id, tick());
     // Geri çekilen istek karşı tarafta da kapansın. Reddedilen isteğin sahibine ise haber verilmez.
@@ -290,26 +317,31 @@ export function removeContact(s: State, id: string) {
   }
 }
 
-export function addPost(s: State, k: Keys, o: { text: string; circle?: string; days: number; img?: ImageRef }): string {
+export function addPost(s: State, k: Keys, o: { text: string; circle?: string; group?: string; days: number; img?: ImageRef }): string {
   const text = clean(o.text, MAX_POST);
   if (!text && !o.img) throw new Error("Paylaşım boş olamaz.");
   const circle = o.circle ? get(s.circles, o.circle) : undefined;
   // Seçilen çember silinmişse sessizce herkese gitmesin.
   if (o.circle && !circle) throw new Error("Seçtiğin çember artık yok.");
-  const to = friends(s).filter(([id]) => !circle || circle.members.includes(id));
+  const group = o.group ? memberOf(s, o.group, k.id) : undefined;
+  if (o.group && !group) throw new Error("Bu grubun üyesi değilsin.");
+  const to = group
+    ? group.members.filter((m) => m.sign !== k.id).map((m) => m.sign)
+    : friends(s).filter(([id]) => !circle || circle.members.includes(id)).map(([id]) => id);
   const id = newId();
   const ts = tick();
   if (!validDays(o.days)) throw new Error("Geçersiz süre.");
   const exp = expiry(ts, o.days);
   const img = o.img && { id: o.img.id, key: o.img.key, w: o.img.w, h: o.img.h };
-  s.posts[id] = { u: ts, from: k.id, ts, text, exp, img: o.img, to: to.map(([f]) => f), audience: circle?.name };
-  for (const [, c] of to) queue(s, c, "post", { text, exp, img }, id);
+  s.posts[id] = { u: ts, from: k.id, ts, text, exp, img: o.img, to, audience: group?.name ?? circle?.name, group: o.group };
+  for (const f of to) queue(s, cardOf(s, f)!, "post", { text, exp, img, group: o.group }, id);
   return id;
 }
 
 const tellAudience = (s: State, p: Post, t: string, b: unknown) => {
+  // Gruba sonradan katılanlar eski paylaşımları almaz; yalnızca gönderilenlere haber verilir.
   for (const f of p.to ?? []) {
-    const c = get(s.contacts, f);
+    const c = cardOf(s, f);
     if (c) queue(s, c, t, b);
   }
 };
@@ -334,12 +366,27 @@ export function setPostDays(s: State, k: Keys, id: string, days: number) {
 
 export function toggleReact(s: State, k: Keys, postId: string) {
   const p = get(s.posts, postId);
-  const c = p && get(s.contacts, p.from);
-  if (!c) return;
+  const c = p && cardOf(s, p.from);
+  if (!p || (!p.group && !c)) return;
   const key = `${postId}.${k.id}`;
   const on = !get(s.reacts, key)?.on;
   s.reacts[key] = { u: tick(), post: postId, from: k.id, on };
-  queue(s, c, "react", { post: postId, on });
+  if (p.group) tellGroup(s, k, p.group, "react", { post: postId, on });
+  else queue(s, c!, "react", { post: postId, on });
+}
+
+const tellGroup = (s: State, k: Keys, group: string, t: string, b: unknown, id = newId()) => {
+  for (const m of memberOf(s, group, k.id)?.members ?? []) if (m.sign !== k.id) queue(s, cardOf(s, m.sign)!, t, b, id);
+};
+
+export function addGroupReply(s: State, k: Keys, postId: string, raw: string) {
+  const text = clean(raw, MAX_POST);
+  const p = get(s.posts, postId);
+  if (!text || !p?.group || !memberOf(s, p.group, k.id)) return;
+  const id = newId();
+  tellGroup(s, k, p.group, "reply", { post: postId, text }, id);
+  const ts = tick();
+  s.replies[id] = { u: ts, post: postId, peer: k.id, mine: true, ts, text, group: p.group };
 }
 
 /** Yanıtlar yalnızca paylaşan ile yanıtlayan arasındadır. */
@@ -367,6 +414,7 @@ export function rename(s: State, raw: string) {
   if (!name || name === s.me.name) return;
   s.me = { ...s.me, u: tick(), name };
   broadcast(s, "profile", profile(s));
+  for (const [id, g] of live(s.groups)) if (g.status === "member") queue(s, cardOf(s, g.owner) ?? g.card, "gname", { g: id, name });
 }
 
 const broadcast = (s: State, t: string, b: unknown) => {
@@ -438,6 +486,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     return;
   }
 
+  if (applyGroup(s, k, m, now)) return;
   if (!c) return;
   const put = (patch: Partial<Contact>) => void (s.contacts[from] = { ...c, ...patch, u: Math.max(now, c.u + 1) });
 
@@ -471,7 +520,8 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
       const text = clean(b.text, MAX_POST);
       const img = isImage(b.img) ? { id: b.img.id, key: b.img.key, w: b.img.w, h: b.img.h } : undefined;
       if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !validExp(b.exp, now)) return;
-      s.posts[m.id] = { u: now, from, ts, text, img, exp: b.exp };
+      // Grup alanı buraya ulaştıysa o grubun üyesi değiliz.
+      if (b.group === undefined) s.posts[m.id] = { u: now, from, ts, text, img, exp: b.exp };
       return;
     }
     case "delete":
@@ -491,7 +541,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
       return;
     }
     case "react": {
-      if (typeof b.post !== "string" || get(s.posts, b.post)?.from !== k.id) return;
+      if (typeof b.post !== "string" || get(s.posts, b.post)?.from !== k.id || get(s.posts, b.post)?.group) return;
       const key = `${b.post}.${from}`;
       if ((s.reacts[key]?.u ?? 0) < m.ts) s.reacts[key] = { u: m.ts, post: b.post, from, on: b.on === true };
       return;
@@ -499,7 +549,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     case "reply": {
       const p = typeof b.post === "string" ? get(s.posts, b.post) : undefined;
       const text = clean(b.text, MAX_POST);
-      const allowed = p && (p.from === from || (p.from === k.id && p.to?.includes(from)));
+      const allowed = p && !p.group && (p.from === from || (p.from === k.id && p.to?.includes(from)));
       if (!allowed || !text || Object.hasOwn(s.replies, m.id)) return;
       s.replies[m.id] = { u: now, post: b.post, peer: from, mine: false, ts, text };
       return;
@@ -515,7 +565,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   }
 }
 
-const isImage = (i: any): i is ImageRef =>
+export const isImage = (i: any): i is ImageRef =>
   !!i && /^[A-Za-z0-9_-]{22}$/.test(i.id) && /^[A-Za-z0-9_-]{43}$/.test(i.key) &&
   [i.w, i.h].every((n) => Number.isInteger(n) && n > 0 && n <= 4096);
 

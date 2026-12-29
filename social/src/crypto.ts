@@ -71,6 +71,17 @@ export function deriveKeys(phrase: string): Keys {
   };
 }
 
+/** Cüzdan kelimelerinden türeyen giriş anahtarı. Tek yönlüdür: bundan cüzdana geri dönülemez. */
+export interface Locker {
+  sign: nacl.SignKeyPair;
+  key: Uint8Array;
+}
+export const lockerSeed = (words: string) => b64(hkdf(sha512, mnemonicToEntropy(normalizePhrase(words), wordlist), utf8("perde-login-v1"), utf8("seed"), 32));
+export function openLocker(seed: string): Locker {
+  const sub = (label: string) => hkdf(sha512, unb64(seed), utf8("perde-login-v1"), utf8(label), 32);
+  return { sign: nacl.sign.keyPair.fromSeed(sub("sign")), key: sub("key") };
+}
+
 /** Numarayı +905321234567 biçimine getirir. Ülke kodu yazılmamış Türkiye cep numaralarını da tanır. */
 export function normalizePhone(raw: string): string {
   let p = raw.replace(/[\s().-]/g, "");

@@ -4,12 +4,15 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Perde önizleme</title>
-    <meta name="claude:search" content="Perde adlı şifreli sosyal ağın Türkçe, tıklanabilir önizlemesi. Akış, mesajlar, kişiler, Ethereum cüzdanı ve gizlilik ayarları gezilebilir. Örnek arkadaşlar yanıt verir; tüm veriler uydurmadır ve sayfa yenilenince sıfırlanır. Bordo perde temalı, açık ve koyu görünümlü bir uygulama." />
+    <meta name="claude:search" content="Perde adlı şifreli sosyal ağın Türkçe, tıklanabilir önizlemesi. Akış, ücretsiz, davetli ve ücretli gruplar, mesajlar, BTC, ETH, TRX ve dolar cüzdanı ve gizlilik ayarları gezilebilir. Örnek arkadaşlar yanıt verir; tüm veriler uydurmadır ve sayfa yenilenince sıfırlanır. Sade, açık ve koyu görünümlü bir uygulama." />
     <link rel="stylesheet" href="../src/web/style.css" />
     <link rel="stylesheet" href="./demo.css" />
   </head>
   <body>
-    <p class="demo-note">Önizleme: kişiler, yazılar ve bakiye uydurmadır, yenileyince sıfırlanır. Parola <b>perde-demo</b>, onay kodu <b>123456</b>. Gerçek para, numara ya da parola kullanma.</p>
+    <div class="demo-note">
+      <p>Önizleme: her şey uydurmadır, yenileyince sıfırlanır. Onay kodu <b>123456</b>, örnek hesabın parolası <b>perde-demo</b>. Gerçek numara, parola ya da cüzdan kelimesi yazma.</p>
+      <button type="button" id="demo-enter" disabled>Örnek hesapla gez</button>
+    </div>
     <div id="app"><p class="demo-wait">Hazırlanıyor…</p></div>
     <script type="module" src="./demo.ts"></script>
   </body>

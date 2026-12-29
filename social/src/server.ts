@@ -2,6 +2,7 @@
 // Telefon numarasının kendisi değil, sunucu anahtarıyla alınmış özeti saklanır.
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Database } from "bun:sqlite";
+import { netsFromEnv, nodeRequest } from "./nodes";
 import { authMessage, b64, isCard, newId, normalizePhone, random, sha256, unb64, utf8, verifyDetached } from "./crypto";
 
 const DAY = 86_400_000;
@@ -21,12 +22,6 @@ const CODE_TRIES = 5;
 const TICKET_TTL = 30 * 60_000;
 const FINDS_PER_DAY = 30;
 const NEVER = 9_999_999;
-
-/** Cüzdanın ihtiyaç duyduğu çağrılar; gerisi geçirilmez. */
-const RPC_METHODS = new Set([
-  "eth_chainId", "eth_getBalance", "eth_getTransactionCount", "eth_getBlockByNumber", "eth_maxPriorityFeePerGas",
-  "eth_estimateGas", "eth_sendRawTransaction", "eth_getTransactionReceipt",
-]);
 
 export type SendSms = (phone: string, text: string) => Promise<void> | void;
 
@@ -58,8 +53,8 @@ export interface ServerOptions {
   /** IP başına dakikalık istek sınırı. */
   rateLimit?: number;
   web?: boolean;
-  /** Zincir kimliği -> Ethereum düğümünün adresi. İstekler buradan geçer; düğüm kullanıcının IP'sini görmez. */
-  rpc?: Record<number, string>;
+  /** Ağ -> düğüm adresi (bkz. nodes.ts). İstekler buradan geçer; düğüm kullanıcının IP'sini görmez. */
+  nets?: Record<string, string>;
   /** Verilmezse kod istekleri "SMS ayarlı değil" hatası döner. */
   sendSms?: SendSms;
   /** Telefon özetlerinin anahtarı. Verilmezse üretilip veritabanında saklanır. */
@@ -78,6 +73,7 @@ export async function startServer(o: ServerOptions = {}) {
     CREATE INDEX IF NOT EXISTS envelope_mb ON envelope (mb, id);
     CREATE TABLE IF NOT EXISTS blob (id TEXT PRIMARY KEY, exp INTEGER NOT NULL, del TEXT NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS phone (hash TEXT PRIMARY KEY, mb TEXT NOT NULL UNIQUE, backup TEXT NOT NULL, card TEXT);
+    CREATE TABLE IF NOT EXISTS locker (id TEXT PRIMARY KEY, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `);
   db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('pepper', ?)").run(b64(random(32)));
@@ -183,7 +179,7 @@ export async function startServer(o: ServerOptions = {}) {
   };
 
   const api = async (req: Request, path: string, ip: string): Promise<Response> => {
-    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|rpc))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
+    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|net))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
     const id = path.split("/")[3] ?? "";
     throttle(req, ip, route === "POST /api/blob" ? 10 : 1);
 
@@ -231,23 +227,18 @@ export async function startServer(o: ServerOptions = {}) {
       }
 
       /* --- Cüzdan ağı --- */
-      case "GET /api/chains":
-        return Response.json(Object.keys(o.rpc ?? {}).map(Number));
-      case "POST /api/rpc/:id": {
-        const url = Object.hasOwn(o.rpc ?? {}, id) ? o.rpc![Number(id)] : undefined;
+      case "GET /api/nets":
+        return Response.json(Object.keys(o.nets ?? {}));
+      case "POST /api/net/:id": {
+        const url = Object.hasOwn(o.nets ?? {}, id) ? o.nets![id] : undefined;
         if (!url) throw new HttpError(404, "Bu ağ sunucuda açık değil.");
-        const { method, params } = json(await readBody(req, 16 * 1024));
-        if (!RPC_METHODS.has(String(method)) || !Array.isArray(params)) throw new HttpError(400, "Geçersiz istek.");
+        const { method, params } = json(await readBody(req, 256 * 1024));
+        const call = Array.isArray(params) ? nodeRequest(id, url, String(method), params) : null;
+        if (!call) throw new HttpError(400, "Geçersiz istek.");
         try {
-          const res = await fetch(url, {
-            method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(15_000),
-          });
-          const r = (await res.json()) as { result?: unknown; error?: { message?: string } };
-          if (r.error) return Response.json({ rpcError: String(r.error.message ?? "bilinmeyen hata").slice(0, 300) });
-          return Response.json({ result: r.result });
+          return Response.json(await call());
         } catch {
-          throw new HttpError(502, "Ethereum ağına ulaşılamadı.");
+          throw new HttpError(502, "Ağa ulaşılamadı.");
         }
       }
 
@@ -304,6 +295,27 @@ export async function startServer(o: ServerOptions = {}) {
         })();
         return Response.json({ ok: true });
       }
+      case "DELETE /api/phone":
+        db.query("DELETE FROM phone WHERE mb = ?").run(auth(req, path, new Uint8Array()));
+        return Response.json({ ok: true });
+
+      /* --- Cüzdanla giriş: kelimelerden türeyen anahtarla açılan kasa. Hangi hesaba ait olduğu bilinmez. --- */
+      case "GET /api/locker": {
+        const row = db.query<{ data: Uint8Array }, [string]>("SELECT data FROM locker WHERE id = ?").get(auth(req, path, new Uint8Array()));
+        if (!row) throw new HttpError(404, "Bu cüzdana bağlı hesap yok.");
+        return new Response(row.data as BodyInit, { headers: { "content-type": "application/octet-stream" } });
+      }
+      case "PUT /api/locker": {
+        const body = await readBody(req, 2048);
+        const key = auth(req, path, body);
+        throttle(req, ip, 30);
+        db.query("INSERT INTO locker (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data").run(key, body);
+        return Response.json({ ok: true });
+      }
+      case "DELETE /api/locker":
+        db.query("DELETE FROM locker WHERE id = ?").run(auth(req, path, new Uint8Array()));
+        return Response.json({ ok: true });
+
       case "PUT /api/phone/backup": {
         const body = await readBody(req, 8192);
         const mb = auth(req, path, body);
@@ -472,13 +484,7 @@ if (import.meta.main) {
     db: process.env.DB ?? "perde.sqlite",
     sendSms,
     pepper: process.env.PHONE_PEPPER,
-    rpc: Object.fromEntries(
-      Object.entries({
-        11155111: process.env.RPC_SEPOLIA_URL ?? "https://ethereum-sepolia-rpc.publicnode.com",
-        1: process.env.RPC_MAINNET_URL,
-        1337: process.env.RPC_LOCAL_URL,
-      }).filter((e): e is [string, string] => !!e[1]),
-    ),
+    nets: netsFromEnv(process.env),
     trustProxy: process.env.TRUST_PROXY === "1",
   });
   console.log(`Perde çalışıyor: ${s.url}`);

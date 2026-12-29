@@ -1,6 +1,6 @@
 # Perde
 
-Uçtan uca şifreli küçük bir sosyal ağ. Kayıt telefon numarasıyla ya da numarasız, 12 veya 15 rastgele kelimeyle yapılır. İçinde kendi anahtarını taşıyan bir Ethereum cüzdanı vardır. Reklam, öneri algoritması, takipçi sayısı ve analitik yoktur.
+Uçtan uca şifreli küçük bir sosyal ağ. Telefonla ya da kripto cüzdanıyla girilir, sonradan ikisi birbirine bağlanabilir. Ücretsiz, davetli ve ücretli özel gruplar kurulabilir. Cüzdan BTC, ETH, TRX ve dolar (USDT, USDC) taşır; anahtarı yalnızca cihazdadır. Reklam, öneri algoritması, takipçi sayısı ve analitik yoktur.
 
 ## Çalıştırma
 
@@ -25,9 +25,12 @@ Tek başına denemek için iki ayrı tarayıcı profili aç, birinin davet bağl
 | `SMS_WEBHOOK_TOKEN` | yok | Verilirse `Authorization: Bearer` başlığında gönderilir |
 | `SMS_DEV` | kapalı | `1` ise kod SMS yerine terminale yazılır. **Yayında açma.** |
 | `PHONE_PEPPER` | üretilir | Telefon özetlerinin anahtarı. Yayında veritabanından ayrı bir yerde sakla ve değiştirme; değişirse kayıtlı numaralar tanınmaz. |
-| `RPC_SEPOLIA_URL` | publicnode.com | Sepolia test ağı düğümü. Boş verilirse ağ kapanır. |
-| `RPC_MAINNET_URL` | kapalı | Gerçek Ethereum ağı. Vermeden önce aşağıdaki cüzdan sınırlarını oku. |
-| `RPC_LOCAL_URL` | kapalı | Yerel geliştirme ağı (zincir kimliği 1337) |
+| `BTC_TESTNET_URL` | blockstream.info/testnet/api | Bitcoin test ağı (Esplora arayüzü). Boş verilirse ağ kapanır; diğer test ağları da öyle. |
+| `ETH_SEPOLIA_URL` | publicnode.com | Ethereum test ağı (JSON-RPC) |
+| `TRON_NILE_URL` | nile.trongrid.io | Tron test ağı (HTTP API) |
+| `BTC_MAINNET_URL`, `ETH_MAINNET_URL`, `TRON_MAINNET_URL` | kapalı | Gerçek ağlar. Vermeden önce aşağıdaki cüzdan sınırlarını oku. |
+| `TRON_API_KEY` | yok | TronGrid anahtarı |
+| `ETH_LOCAL_URL` | kapalı | Yerel geliştirme ağı (zincir kimliği 1337) |
 | `TRUST_PROXY` | kapalı | `1` ise hız sınırı için IP, `X-Forwarded-For` başlığının son değerinden okunur. Yalnızca kendi ters vekilin arkasında aç. |
 | `MAX_BLOB_BYTES` | 5 GiB | Şifreli görsellerin toplam üst sınırı |
 
@@ -35,16 +38,17 @@ Tek başına denemek için iki ayrı tarayıcı profili aç, birinin davet bağl
 
 ## Özellikler
 
-- Telefon numarası ve SMS koduyla kayıt; yeni cihazda numara, kod ve parola ile giriş
+- Telefonla giriş (SMS kodu ve parola) ya da cüzdanla giriş (12 veya 15 kelime). Ayarlardan ikisi de bağlanır; son giriş yöntemi kaldırılamaz.
+- Özel gruplar: ücretsiz (bağlantısı olan girer), davetli (sahibi davet eder ya da onaylar), ücretli (giriş ücretini bir kez ödeyen girer). En çok 100 üye.
 - Gizlilik ayarları: numarayla bulunma, numarayı gösterme, istek alma, son görülme, okundu bilgisi, otomatik kilit. İstek alma dışında hepsi başta kapalıdır.
 - Metin ve görsel paylaşımı; tüm arkadaşlara ya da seçilen bir çembere
 - Silinme süresini kullanıcı seçer: 1 saatten 1 yıla ya da silene kadar. Sonradan değiştirilebilir; paylaşım herkesten ya da yalnızca kendinden silinebilir.
-- Beğeni ve yanıtları yalnızca paylaşan kişi görür
+- Arkadaş paylaşımlarında beğeni ve yanıtları yalnızca paylaşan görür; grup paylaşımlarında tüm üyeler görür
 - Birebir mesajlaşma
 - Görsellerden konum ve cihaz bilgisi (EXIF) cihazdayken silinir
 - Pencere odağı kaybedince ekranı örten perde, süresi seçilebilen otomatik kilit
-- Parola unutulursa kurtarma kelimeleri; cihazlar arası eşitleme
-- Ethereum cüzdanı: oluşturma (12 ya da 15 kelime), içe aktarma, bakiye, alma, gönderme. MetaMask ile aynı adresi üretir (`m/44'/60'/0'/0/0`).
+- Cihazlar arası eşitleme
+- Cüzdan: BTC, ETH, TRX, USDT (Tron ve Ethereum), USDC (Ethereum). Oluşturma, içe aktarma, alma, gönderme. Aynı kelimeler MetaMask, TronLink ve BIP-84 destekleyen Bitcoin cüzdanlarında aynı adresleri açar.
 - Güvenlik numarasıyla kimlik doğrulama
 
 ## Nasıl çalışır
@@ -56,7 +60,11 @@ Hesabın kelimelerinden birbirinden bağımsız anahtarlar türetilir: sosyal ki
 - **Telefon:** Sunucu numaranın anahtarlı özetini ve hesabın parolayla şifrelenmiş anahtarını (scrypt) tutar. Yedek, ancak SMS kodu doğrulanınca verilir.
 - **Kasa:** Arkadaş listesi ve içerik, sunucuda yalnızca kullanıcının açabildiği tek bir şifreli blok olarak saklanır.
 
-Cüzdanın kelimeleri hesaptan ayrıdır; yalnızca o cihazda, parolayla şifreli saklanır. Kasaya ve sunucuya yazılmaz. Ağ istekleri kimliksiz olarak sunucu üzerinden geçer, böylece Ethereum düğümü kullanıcının IP adresini görmez.
+- **Gruplar:** Üye listesi ve kurallar yalnızca üyelerin cihazlarındadır; sunucu grubun varlığını bilmez. Katılma kararını sahibinin uygulaması verir, bu yüzden istekler ve ödemeler sahibi uygulamayı açtığında işlenir.
+- **Ücretli giriş:** Para aracısız, doğrudan sahibin cüzdanına gider. Ödeyen, ödeyen adresin sahibi olduğunu imzayla kanıtlar; sahibin uygulaması işlemi zincirden doğrular ve aynı işlemi ikinci kez kabul etmez.
+- **Cüzdanla giriş:** Kelimelerden tek yönlü ayrı bir anahtar türetilir. Sunucu yalnızca bu anahtarla açılan şifreli hesap kaydını tutar; cüzdan adresini ya da hangi hesaba ait olduğunu bilmez.
+
+Cüzdanın kelimeleri yalnızca o cihazda, parolayla şifreli saklanır; sunucuya yazılmaz. Cüzdanla giriş bağlıysa kelimelerden türeyen giriş anahtarı şifreli kasada durur, ondan cüzdana dönülemez. Ağ istekleri kimliksiz olarak sunucu üzerinden geçer, böylece düğümler kullanıcının IP adresini görmez.
 
 | Sunucu görür | Sunucu göremez |
 | --- | --- |
@@ -76,11 +84,14 @@ Bu sürüm **bağımsız bir güvenlik denetiminden geçmedi**. Hayati risk taş
 - **SIM kart ele geçirme:** Saldırgan şifreli yedeği alıp zayıf bir parolayı deneyerek kırabilir ya da numarayı yeni bir hesaba bağlayabilir. Güçlü parola içeriği korur.
 - **Numarayla bulunan kişinin anahtarını sunucu verir.** Önemli yazışmalardan önce güvenlik numarasını karşılaştırın.
 - **SMS maliyeti:** Numara ve IP başına sınır var, toplam harcama sınırı yok. Bunu SMS sağlayıcında ayarla.
-- **Cüzdan varsayılan olarak yalnızca test ağındadır.** Denetlenmemiş bir web cüzdanında, ele geçirilmiş sunucu anahtarı çalabilir. Gerçek ağı bağımsız denetimden önce açma. Yalnızca ağın kendi parası desteklenir, token yoktur.
+- **Cüzdan varsayılan olarak yalnızca test ağındadır.** Denetlenmemiş bir web cüzdanında, ele geçirilmiş sunucu anahtarı çalabilir. Gerçek ağı bağımsız denetimden önce açma. Gerçek ağlarda hiç denenmedi.
+- **Ödeme kişileri birbirine bağlar.** Ücretli grupta ödeyen ve sahibi birbirinin adresini, o adresin herkese açık geçmişini görür. İade yoktur; grup kapansa da para sahibinde kalır.
+- **Grup üyeleri birbirinin sosyal kimlik anahtarını görür.** Yeni katılan eski paylaşımları göremez.
+- **Cüzdan kelimelerini ele geçiren** hem paraya hem, giriş bağlıysa, hesaba ulaşır.
 - **Cüzdan adresi ile IP eşleşebilir.** Sunucu, bir IP'den hangi adresin bakiyesinin sorulduğunu o an görür (kaydetmez).
 - **Web uygulamasını sunucu gönderir.** Ele geçirilmiş bir sunucu değiştirilmiş kod sunabilir. Kalıcı çözüm imzalı mobil ya da masaüstü uygulamadır.
 - **Sunucu eski kasayı geri verebilir.** İçeriği değiştiremez, ama kasanın önceki bir sürümünü sunabilir.
 - **Silme iyi niyete dayanır.** Alıcı ekran görüntüsü alabilir ya da değiştirilmiş bir istemci kullanabilir.
 - **Kasa sınırı 30 MB.** Dolarsa önce başkalarından gelen en eski içerik silinir.
 - **Bir yıl girilmeyen hesaplar** sunucudan silinir.
-- Bildirim, grup sohbeti ve kötüye kullanım bildirme aracı henüz yok.
+- Bildirim ve kötüye kullanım bildirme aracı henüz yok.

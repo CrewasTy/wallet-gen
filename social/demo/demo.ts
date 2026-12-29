@@ -1,10 +1,13 @@
 // Kurulumsuz önizleme: üç örnek arkadaş, bellek içi sunucu ve gerçek uygulama arayüzü.
+import { render } from "preact";
 import { Client } from "../src/client";
 import { createPhrase, lockWithPassword } from "../src/crypto";
+import * as G from "../src/groups";
 import * as S from "../src/state";
-import { storeWallet } from "../src/wallet";
+import { addressesOf, storeWallet } from "../src/wallet";
 import { start } from "../src/web/app";
 import { saveDevice } from "../src/web/gate";
+import { isMined } from "./nodes";
 import { demoFetch } from "./server";
 
 const PASSWORD = "perde-demo";
@@ -120,10 +123,58 @@ async function seed() {
   await deniz.flush();
   await me.sync();
 
+  // Gruplar: biri bizim (davetli), biri ücretsiz üyelik, biri ücretli
+  const [selin, onur] = await Promise.all([person("Selin"), person("Onur")]);
+  const join = async (c: Client, owner: Client, id: string) => {
+    const target = G.decodeGroupLink(G.groupLink(owner.state, owner.keys, id));
+    await c.mutate((s, k) => G.askToJoin(s, k, target));
+    await c.flush();
+    await owner.sync();
+    await owner.flush();
+    await c.sync();
+  };
+  at(60 * 20);
+  const mutfak = await me.mutate((s, k) => G.createGroup(s, k, { name: "Mahalle mutfağı", about: "Tarifler, pazar haberleri ve ortak sofralar.", rule: { kind: "invite" } }));
+  await me.mutate((s, k) => (G.inviteToGroup(s, k, mutfak, deniz.keys.id), G.inviteToGroup(s, k, mutfak, ece.keys.id)));
+  await me.flush();
+  for (const f of [deniz, ece]) {
+    await f.sync();
+    await f.mutate((s, k) => G.answerInvite(s, k, mutfak));
+    await f.flush();
+    await me.sync();
+  }
+  await me.flush();
+  await Promise.all([deniz.sync(), ece.sync()]);
+  const film = await cem.mutate((s, k) => G.createGroup(s, k, { name: "Perşembe filmleri", about: "Her hafta bir film, spoiler serbest.", rule: { kind: "free" } }));
+  for (const f of [me, selin]) await join(f, cem, film);
+  const atolye = await ece.mutate((s, k) => G.createGroup(s, k, {
+    name: "Ece'nin seramik atölyesi", about: "Haftalık ders videoları, sır tarifleri ve sorularınıza yanıtlar.",
+    rule: { kind: "paid", price: { asset: "trx-nile/USDT", amount: "5000000", address: addressesOf(createPhrase()).trx } },
+  }));
+  await join(me, ece, atolye);
+  await ece.mutate((s, k) => S.addPost(s, k, { text: "Hoş geldiniz! İlk ders: kili hava kabarcığı kalmayacak şekilde yoğurmak.", group: atolye, days: S.FOREVER }));
+
+  at(60 * 3);
+  await selin.sync();
+  await selin.mutate((s, k) => S.addPost(s, k, { text: "Bu hafta Yeşilçam'dan bir şey seçelim mi?", group: film, days: 7 }));
+  await selin.flush();
+  await Promise.all([me.sync(), cem.sync()]);
+  at(95);
+  await ece.mutate((s, k) => S.addPost(s, k, { text: "Pazarda enginar bollaşmış, tanesi uygun. Akşama zeytinyağlı yapıyorum.", group: mutfak, days: 7 }));
+  await ece.flush();
+  await Promise.all([me.sync(), deniz.sync()]);
+  await deniz.mutate((s, k) => {
+    const id = S.live(s.posts).find(([, p]) => p.group === mutfak)![0];
+    S.addGroupReply(s, k, id, "Bana da bir tabak ayır!");
+    S.toggleReact(s, k, id);
+  });
+  await deniz.flush();
   at(42);
   await say(me, deniz, "Fotoğraf çok güzel, neresi orası?");
   at(38);
   await say(deniz, me, "Bizim koy! Yarın akşam yine gideceğiz, gelsene.");
+  at(20);
+  await join(onur, me, mutfak);
   at(12);
   await say(cem, me, "Yeni eve ne zaman geliyorsun?");
   at(3);
@@ -132,7 +183,7 @@ async function seed() {
   await mert.flush();
   await me.sync();
   Date.now = realNow;
-  return { me, friends: [deniz, cem, ece, mert] };
+  return { me, friends: [deniz, cem, ece, mert, selin] };
 }
 
 const ANSWERS = ["Süper, haberleşiriz!", "Bence de.", "Akşam ararım, uzun hikâye.", "Tamamdır."];
@@ -155,6 +206,7 @@ function liven(friends: Client[]) {
         seen.add(id);
         await f.mutate((s, k) => S.toggleReact(s, k, id));
       }
+      await f.checkPayments(async (_price, hash) => isMined(hash) || null).catch(() => {});
       await f.active().catch(() => {});
     }
     setTimeout(loop, 2500);
@@ -163,7 +215,18 @@ function liven(friends: Client[]) {
 }
 
 const { me, friends } = await seed();
-saveDevice(await lockWithPassword(me.phrase, PASSWORD));
-await storeWallet(createPhrase(15), PASSWORD, me.keys.vault);
-start(me);
+const box = await lockWithPassword(me.phrase, PASSWORD);
+const root = document.getElementById("app")!;
+root.replaceChildren();
+start();
+const enter = document.getElementById("demo-enter") as HTMLButtonElement;
+enter.disabled = false;
+enter.onclick = async () => {
+  enter.disabled = true;
+  saveDevice(box);
+  await storeWallet(createPhrase(15), PASSWORD, me.keys.vault);
+  render(null, root);
+  start(me);
+  enter.remove();
+};
 liven(friends);
