@@ -31,10 +31,12 @@ export function useTask(): { busy: boolean; error: string; run: (fn: () => unkno
 
 export const ErrorLine = ({ text }: { text: string }) => (text ? <p class="error" role="alert">{text}</p> : null);
 
+/** Kişiye özel sabit renk. */
+export const colorOf = (id: string) => `oklch(0.47 0.09 ${[...id.slice(0, 6)].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) % 360, 7)})`;
+
 export function Avatar({ id, name, size = 40 }: { id: string; name: string; size?: number }) {
-  const hue = [...id.slice(0, 6)].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) % 360, 7);
   return (
-    <span class="avatar" aria-hidden="true" style={{ width: `${size}px`, height: `${size}px`, fontSize: `${size * 0.42}px`, background: `oklch(0.47 0.09 ${hue})` }}>
+    <span class="avatar" aria-hidden="true" style={{ width: `${size}px`, height: `${size}px`, fontSize: `${size * 0.42}px`, background: colorOf(id) }}>
       {([...name][0] ?? "?").toLocaleUpperCase("tr")}
     </span>
   );

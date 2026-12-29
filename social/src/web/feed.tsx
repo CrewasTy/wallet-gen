@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
 import { nameIn } from "../groups";
 import * as S from "../state";
 import type { Props } from "./app";
 import { prepareImage } from "./image";
-import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, ago, left, useTask } from "./ui";
+import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, ago, colorOf, left, useTask } from "./ui";
 
 /** Kişinin adı: arkadaşsa bizdeki, değilse gruptaki. */
 const nameOf = (c: Client, s: S.State, id: string, group?: string) =>
@@ -31,6 +31,19 @@ export function Feed(p: Props) {
   );
 }
 
+/** Kısa yazılar karede büyük harflerle durur, uzunlar düz metin olarak okunur. */
+const isShort = (text: string) => text.length <= 180 && text.split("\n").length <= 5;
+const sizeOf = (text: string) => (text.length <= 70 ? "big" : "");
+/** Karenin zemini paylaşanın renginden gelir. */
+const hue = (id: string) => ({ "--who": colorOf(id) });
+
+/** Süre doldukça karenin üstündeki rayda kapanan perde. Süresi olmayan paylaşımda yoktur. */
+function Curtain({ post }: { post: S.Post }) {
+  if (!post.exp) return null;
+  const gone = Math.min(1, Math.max(0.03, (Date.now() - post.ts) / (post.exp - post.ts)));
+  return <div class="curtain" aria-hidden="true"><div style={{ width: `${gone * 100}%` }} /></div>;
+}
+
 export function Composer({ c, s, group }: Props & { group?: string }) {
   const [text, setText] = useState("");
   const [open, setOpen] = useState(false);
@@ -48,9 +61,15 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
     setImg(undefined);
   };
   const active = open || !!text || !!img;
+  const prompt = group ? "Gruba bir şey yaz" : "Ne paylaşmak istersin?";
+  const pick = () => file.current?.click();
+  const field = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    if (open) field.current?.focus();
+  }, [open]);
   return (
     <form
-      class={`composer ${active ? "active" : ""}`}
+      class="card composer"
       onSubmit={(e) => {
         e.preventDefault();
         void t.run(async () => {
@@ -62,46 +81,59 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
         });
       }}
     >
-      <Avatar id={c.keys.id} name={s.me.name} />
-      <textarea
-        aria-label="Paylaşımın" placeholder={group ? "Gruba ne anlatmak istersin?" : "Ne paylaşmak istersin?"} rows={active ? 3 : 1}
-        maxLength={S.MAX_POST} value={text} onFocus={() => setOpen(true)} onInput={(e) => setText(e.currentTarget.value)}
-      />
-      {active && (
-        <div class="tools">
+      {active ? (
+        <>
           {img && (
-            <figure class="preview">
-              <img src={img.url} alt="Eklenecek görsel" />
+            <figure>
+              <div class="picture"><img src={img.url} alt="Eklenecek görsel" /></div>
               <figcaption>Konum ve cihaz bilgisi silindi. <button type="button" class="link" onClick={dropImg}>Görseli kaldır</button></figcaption>
             </figure>
           )}
-          <ErrorLine text={t.error} />
-          <div class="row">
-            <button type="button" class="round" aria-label="Görsel ekle" onClick={() => file.current?.click()}><Icon name="image" /></button>
-            {!group && (
-              <select aria-label="Kimler görsün" value={to} onChange={(e) => setTo(e.currentTarget.value)}>
-                <option value="">Tüm arkadaşlar</option>
-                {S.live(s.circles).map(([id, x]) => <option key={id} value={`c:${id}`}>{x.name}</option>)}
-                {groups.map(([id, g]) => <option key={id} value={`g:${id}`}>{g.name} grubu</option>)}
-              </select>
-            )}
-            <Days label="Ne kadar kalsın" value={days} onChange={setDays} />
-            <button class="primary push" disabled={t.busy || (!text.trim() && !img)}>{count > 0 ? "Paylaş" : "Kendine kaydet"}</button>
+          <div class={img || !isShort(text) ? "caption" : `stage ${sizeOf(text)}`} style={hue(c.keys.id)}>
+            <textarea
+              ref={field} aria-label="Paylaşımın" placeholder={img ? "Bir açıklama ekle" : prompt} rows={1}
+              maxLength={S.MAX_POST} value={text} onInput={(e) => setText(e.currentTarget.value)}
+            />
           </div>
-          <input
-            ref={file} type="file" accept="image/*" hidden
-            onChange={(e) => {
-              const f = e.currentTarget.files?.[0];
-              e.currentTarget.value = "";
-              if (f) void t.run(async () => {
-                const next = await prepareImage(f);
-                dropImg();
-                setImg(next);
-              });
-            }}
-          />
+          <div class="tools">
+            <ErrorLine text={t.error} />
+            <div class="picks">
+              {!group && (
+                <select aria-label="Kimler görsün" value={to} onChange={(e) => setTo(e.currentTarget.value)}>
+                  <option value="">Tüm arkadaşlar</option>
+                  {S.live(s.circles).map(([id, x]) => <option key={id} value={`c:${id}`}>{x.name}</option>)}
+                  {groups.map(([id, g]) => <option key={id} value={`g:${id}`}>{g.name} grubu</option>)}
+                </select>
+              )}
+              <Days label="Ne kadar kalsın" value={days} onChange={setDays} />
+            </div>
+            <div class="row">
+              <button type="button" class="round" aria-label="Görsel ekle" onClick={pick}><Icon name="image" /></button>
+              <button type="button" class="quiet push" onClick={() => (setText(""), setOpen(false), dropImg())}>Vazgeç</button>
+              <button class="primary" disabled={t.busy || (!text.trim() && !img)}>{count > 0 ? "Paylaş" : "Kendine kaydet"}</button>
+            </div>
+          </div>
+        </>
+      ) : (
+        <div class="starter">
+          <Avatar id={c.keys.id} name={s.me.name} />
+          <button type="button" class="ask" onClick={() => setOpen(true)}>{prompt}</button>
+          <button type="button" class="round" aria-label="Görsel ekle" onClick={pick}><Icon name="image" /></button>
         </div>
       )}
+      <input
+        ref={file} type="file" accept="image/*" hidden
+        onChange={(e) => {
+          const f = e.currentTarget.files?.[0];
+          e.currentTarget.value = "";
+          if (f) void t.run(async () => {
+            const next = await prepareImage(f);
+            dropImg();
+            setImg(next);
+          });
+        }}
+      />
+      {!active && <ErrorLine text={t.error} />}
     </form>
   );
 }
@@ -121,25 +153,33 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
   // Arkadaş paylaşımında beğeni sayısını yalnızca paylaşan görür.
   const likes = mine || post.group ? likers.length : 0;
   return (
-    <article class="post">
-      <Avatar id={post.from} name={name} />
+    <article class="card post">
+      <header>
+        <Avatar id={post.from} name={name} />
+        <p class="grow">
+          <strong>{name}</strong>
+          <small>
+            {post.group && !inGroup && <><button type="button" class="link" onClick={() => go("groups", post.group)}>{S.get(s.groups, post.group)?.name}</button> · </>}
+            {ago(post.ts)}{mine && !post.group && ` · ${post.audience ?? "Tüm arkadaşlar"}`}
+          </small>
+        </p>
+        <button type="button" class="round" aria-label={mine ? "Paylaşımı yönet" : "Akıştan kaldır"} onClick={() => setAsk(true)}><Icon name="more" /></button>
+      </header>
+      <div class="frame">
+        <Curtain post={post} />
+        {post.img ? <Picture c={c} img={post.img} name={name} />
+          : isShort(post.text) ? <div class={`stage ${sizeOf(post.text)}`} style={hue(post.from)}><p class="text">{post.text}</p></div>
+          : <p class="text caption">{post.text}</p>}
+      </div>
       <div class="post-body">
-        <header>
-          <p>
-            <strong>{name}</strong>
-            {post.group && !inGroup && <> · <button type="button" class="link" onClick={() => go("groups", post.group)}>{S.get(s.groups, post.group)?.name}</button></>}
-            <small>{ago(post.ts)} · {left(post.exp)}{mine && !post.group && ` · ${post.audience ?? "Tüm arkadaşlar"}`}</small>
-          </p>
-          <button type="button" class="round" aria-label={mine ? "Paylaşımı yönet" : "Akıştan kaldır"} onClick={() => setAsk(true)}><Icon name="more" /></button>
-        </header>
-        {post.text && <p class="text">{post.text}</p>}
-        {post.img && <Picture c={c} img={post.img} name={name} />}
         <div class="actions">
           {canLike
             ? <button type="button" aria-pressed={liked} aria-label={liked ? "Beğenini geri al" : "Beğen"} onClick={() => void c.mutate((st, k) => S.toggleReact(st, k, id)).catch(() => {})}><Icon name="heart" />{likes > 0 && likes}</button>
             : likes > 0 && <span class="stat" title={likers.map((l) => nameOf(c, s, l)).join(", ")}><Icon name="heart" />{likers.map((l) => nameOf(c, s, l)).join(", ")}</span>}
           {(!mine || post.group || replies.length > 0) && <button type="button" aria-expanded={talk} aria-label="Yanıtlar" onClick={() => setTalk(!talk)}><Icon name="chat" />{replies.length > 0 && replies.length}</button>}
+          <small class="push">{left(post.exp)}</small>
         </div>
+        {post.img && post.text && <p class="text">{post.text}</p>}
         {talk && post.group && <GroupThread c={c} s={s} id={id} group={post.group} list={replies} />}
         {talk && [...threads].map(([peer, list]) => <Thread key={peer} c={c} s={s} id={id} peer={peer} list={list} mine={mine} />)}
       </div>
@@ -236,6 +276,7 @@ function Thread({ c, s, id, peer, list, mine }: { c: Client; s: S.State; id: str
 function Picture({ c, img, name }: { c: Client; img: S.ImageRef; name: string }) {
   const [url, setUrl] = useState("");
   const [failed, setFailed] = useState(false);
+  const [whole, setWhole] = useState(false);
   useEffect(() => {
     let made = "";
     let gone = false;
@@ -250,7 +291,14 @@ function Picture({ c, img, name }: { c: Client; img: S.ImageRef; name: string })
       if (made) URL.revokeObjectURL(made);
     };
   }, [img.id]);
-  if (failed) return <p class="meta">Görsel açılamadı ya da artık yok.</p>;
-  return <div class="picture" style={{ aspectRatio: `${img.w} / ${img.h}` }}>{url && <img src={url} alt={`${name} tarafından paylaşılan görsel`} />}</div>;
+  if (failed) return <p class="caption meta">Görsel açılamadı ya da artık yok.</p>;
+  const cropped = Math.abs(img.w / img.h - 1) > 0.02;
+  return (
+    <button
+      type="button" class="picture" disabled={!cropped} style={{ aspectRatio: whole ? `${img.w} / ${img.h}` : "1" }}
+      aria-label={whole ? "Görseli kareye sığdır" : "Görselin tamamını göster"} onClick={() => setWhole(!whole)}
+    >
+      {url && <img src={url} alt={`${name} tarafından paylaşılan görsel`} />}
+    </button>
+  );
 }
-
