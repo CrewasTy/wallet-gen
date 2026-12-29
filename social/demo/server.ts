@@ -3,6 +3,7 @@
 import type { ServerView } from "../src/client";
 import type { Config } from "../src/config";
 import { b64, newId, sha256, unb64, utf8 } from "../src/crypto";
+import { DAY } from "../src/state";
 import { save, saved } from "./keep";
 import { DEMO_NETS, demoNode } from "./nodes";
 
@@ -18,22 +19,34 @@ const blobs = new Map<string, { d: Uint8Array; exp: number }>();
 const phones = new Map<string, { mb: string; backup: string; card: unknown }>();
 const tickets = new Map<string, string>();
 const lockers = new Map<string, Uint8Array>();
+const pages = new Map<string, { rev: number; pass: string; data: Uint8Array }>();
+interface Talk {
+  page: string;
+  exp: number;
+  closed: boolean;
+  v: number;
+  likes: Set<string>;
+  /** Silinen yorumun yeri boş kalır. */
+  says: { id: string; del: string; d?: string }[];
+}
+const talks = new Map<string, Talk>();
 let seq = Date.now();
 
-const shelves = { box: boxes, blob: blobs, phone: phones, locker: lockers } as Record<string, Map<string, unknown>>;
-const hashOf = (phone: string) => b64(sha256(utf8(phone)));
-const expiry = (h: Headers) => Date.now() + Number(h.get("x-days")) * 86_400_000;
-/** Örnek hesapların kutuları. Örnekler kurulurken boştur ve hiçbir şey saklanmaz. */
+const shelves = { box: boxes, blob: blobs, phone: phones, locker: lockers, page: pages, talk: talks } as Record<string, Map<string, unknown>>;
+const hashOf = (secret: string | null) => b64(sha256(utf8(secret ?? "")));
+const until = (days: number) => (days ? Date.now() + days * DAY : Infinity);
+const expiry = (h: Headers) => until(Number(h.get("x-days")));
+/** Örnek hesapların kutuları ve sayfaları. Örnekler kurulurken boştur ve hiçbir şey saklanmaz. */
 let samples: Set<string> | undefined;
 
 /** Kaydın son hâlini tarayıcıya yazar. */
-function keep(shelf: "box" | "blob" | "phone" | "locker", id: string, owner = "") {
+function keep(shelf: "box" | "blob" | "phone" | "locker" | "page" | "talk", id: string, owner = "") {
   if (samples && !samples.has(owner)) void save(`${shelf}.${id}`, shelves[shelf]!.get(id)).catch(() => {});
 }
 
 /** Örnekler kurulunca çağrılır: bu tarayıcıda açılmış hesapları getirir, bundan sonrakileri de saklar. Saklanamıyorsa false döner. */
 export async function remember(): Promise<boolean> {
-  samples = new Set(boxes.keys());
+  samples = new Set([...boxes.keys(), ...pages.keys()]);
   const old = await saved().catch(() => null);
   for (const [key, v] of old ?? []) {
     const [shelf = "", id = ""] = key.split(".");
@@ -52,6 +65,26 @@ function unbind(mb: string) {
   }
 }
 
+/** Listede kalmayan yorum kutularını siler. */
+function dropTalks(page: string, kept = new Set<string>()) {
+  for (const [id, t] of talks) {
+    if (t.page !== page || kept.has(id)) continue;
+    talks.delete(id);
+    keep("talk", id, page);
+  }
+}
+/** Kutudaki değişikliği duyurur ve saklar. */
+function touch(id: string, t: Talk) {
+  t.v++;
+  keep("talk", id, t.page);
+}
+/** Örnek sayfaları kalabalık gösterir: bu paylaşımı `n` kişi daha beğenmiş olur. */
+export function cheer(id: string, n: number) {
+  const t = talks.get(id)!;
+  for (let i = 0; i < n; i++) t.likes.add(`${id}.${i}`);
+  t.v++;
+}
+
 const ok = (v: unknown = { ok: true }) => Response.json(v);
 const fail = (status: number, error: string) => Response.json({ error }, { status });
 
@@ -63,7 +96,7 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
   const mb = h.get("x-key") ?? "";
   const id = path.split("/")[3] ?? "";
   const box = boxes.get(mb);
-  const route = `${init.method ?? "GET"} ${path.replace(/^(\/api\/(?:send|blob|net|key))\/.+$/, "$1/:id")}`;
+  const route = `${init.method ?? "GET"} ${path.replace(/^(\/api\/(?:send|blob|net|key|page|talk))\/.+$/, "$1/:id")}`;
 
   switch (route) {
     case "PUT /api/mailbox":
@@ -160,6 +193,63 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
     case "DELETE /api/phone":
       unbind(mb);
       return ok();
+    case "GET /api/page/:id": {
+      const page = pages.get(id);
+      return !page ? fail(404, "Bu profil artık yok.") : page.pass !== hashOf(h.get("x-pass")) ? fail(403, "Bu profil sana kapalı.") : new Response(page.data as BodyInit);
+    }
+    case "PUT /api/page": {
+      const { rev, pass, data, talks: rows } = JSON.parse(text()) as { rev: number; pass: string; data: string; talks: [string, number, number][] };
+      if ((pages.get(mb)?.rev ?? 0) > rev) return fail(409, "Profil başka bir cihazda değişti.");
+      pages.set(mb, { rev, pass, data: unb64(data) });
+      keep("page", mb, mb);
+      dropTalks(mb, new Set(rows.map(([t]) => t)));
+      for (const [t, day, mute] of rows) {
+        const [exp, closed, old] = [day ? day * DAY : Infinity, mute === 1, talks.get(t)];
+        if (old?.exp === exp && old.closed === closed) continue;
+        const next = { page: mb, v: 0, likes: new Set<string>(), says: [], ...old, exp, closed };
+        talks.set(t, next);
+        touch(t, next);
+      }
+      return ok();
+    }
+    case "DELETE /api/page":
+      pages.delete(mb);
+      keep("page", mb, mb);
+      dropTalks(mb);
+      return ok();
+    case "DELETE /api/talk/:id": {
+      const t = talks.get(id);
+      if (t?.likes.delete(hashOf(h.get("x-delete")))) touch(id, t);
+      return ok();
+    }
+    case "GET /api/talk/:id":
+    case "POST /api/talk/:id":
+    case "PUT /api/talk/:id": {
+      const t = talks.get(id);
+      if (!t || t.exp < Date.now()) return fail(404, "Bu paylaşım artık yok.");
+      if (pages.get(t.page)?.pass !== hashOf(h.get("x-pass"))) return fail(403, "Bu paylaşım sana kapalı.");
+      if (init.method === "PUT") t.likes.add(h.get("x-like")!);
+      else if (init.method === "POST") {
+        if (t.closed) return fail(403, "Bu paylaşım yoruma kapalı.");
+        t.says.push({ id: h.get("x-id")!, del: h.get("x-delete-hash")!, d: b64(body as Uint8Array) });
+      } else {
+        const { v, closed, likes } = t;
+        const says = t.says.flatMap(({ id, d }) => (d ? { id, d } : []));
+        const tail = Number(h.get("x-tail"));
+        return ok(Number(h.get("x-v")) === v ? { v } : { v, closed, likes: likes.size, liked: likes.has(h.get("x-like") ?? ""), count: says.length, says: tail ? says.slice(-tail) : [] });
+      }
+      touch(id, t);
+      return ok();
+    }
+    case "POST /api/unsay": {
+      const { talk, id: say, del } = JSON.parse(text()) as { talk: string; id: string; del?: string };
+      const t = talks.get(talk);
+      const x = t?.says.find((y) => y.id === say && y.d && (del ? y.del === hashOf(del) : t.page === mb));
+      if (!t || !x) return fail(404, "Bu yorum artık yok.");
+      delete x.d;
+      touch(talk, t);
+      return ok();
+    }
     case "GET /api/locker":
       return lockers.has(mb) ? new Response(lockers.get(mb) as BodyInit) : fail(404, "Bu cüzdana bağlı hesap yok.");
     case "PUT /api/locker":

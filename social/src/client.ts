@@ -1,7 +1,7 @@
 // Sunucuyla konuşan motor. Tarayıcı arayüzünden bağımsızdır, bu yüzden testlerde aynen çalışır.
 import {
   type Card, type Keys, type Locker, type PageRef, authMessage, b64, boxPrint, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, lockerSeed, markOf, newId, normalizePhone,
-  openLocker, openSeal, passOf, random, seal, sha256, signDetached, unb64, unlock, utf8,
+  type Pair, openLocker, openSeal, passOf, random, seal, sha256, signDetached, unb64, unlock, utf8,
 } from "./crypto";
 import { follows } from "./follow";
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
@@ -678,7 +678,6 @@ export async function fetchTalk(id: string, p: Post, ref: PageRef, tail: number,
   return { ...rest, tail, says: says.flatMap((x) => known.get(x.id) ?? openSay(id, p.tk ?? "", x.id, unb64(x.d)) ?? []) };
 }
 
-type Pair = { publicKey: Uint8Array; secretKey: Uint8Array };
 function signedSend(pair: Pair, origin: string, method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
   const ts = String(Date.now());
   const nonce = newId();

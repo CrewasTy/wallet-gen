@@ -1,7 +1,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { Client } from "../src/client";
 import {
-  createPhrase, decodeInvite, deriveKeys, encodeInvite, isPhrase, lock, lockWithPassword, newId, openSeal, safetyNumber, seal, unlock, unlockWithPassword, utf8,
+  createPhrase, decodeInvite, deriveKeys, encodeInvite, isPhrase, isSigned, lock, lockWithPassword, newId, openSeal, safetyNumber, seal, signText, unlock, unlockWithPassword, utf8,
 } from "../src/crypto";
 import * as G from "../src/groups";
 import { startServer } from "../src/server";
@@ -34,6 +34,16 @@ test("kripto: türetme, parola, davet, güvenlik numarası", async () => {
   const l = lock(utf8("x"), k.vault);
   l[l.length - 1]! ^= 1;
   expect(() => unlock(l, k.vault)).toThrow();
+});
+
+test("kimlik ve imza değişmez: aynı kelimeler her sürümde aynı hesabı açar", () => {
+  const k = deriveKeys("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about");
+  expect(k.id).toBe("wj2BqxpGTV1nxy6QEotmqEbw4qsr8ZmIiAQ2O5P2u0w");
+  const sig = "NX7ZM7AcbL_hkAOPDfKhMqLgjQgKkkx4iVincFtHVqa0HwS2rE59CLWJyLimo6wHMBqg3qCZVChnASx5OwvhDw";
+  expect(signText(k, "post", "Merhaba")).toBe(sig);
+  expect(isSigned(k.id, "post", "Merhaba", sig)).toBe(true);
+  for (const [text, s, by] of [["merhaba", sig, k.id], ["Merhaba", sig.slice(4), k.id], ["Merhaba", sig, "AAAA"], ["Merhaba", undefined, k.id]] as const) expect(isSigned(by, "post", text, s)).toBe(false);
+  expect(isSigned(k.id, "say", "Merhaba", sig)).toBe(false);
 });
 
 test("zarf: yalnızca alıcı açar, boyut içerik uzunluğunu sızdırmaz, başkasına iletilemez", () => {
