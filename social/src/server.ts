@@ -38,6 +38,14 @@ const RING_DELAY = 8000;
 /** Kutusuna bakmayan kişiye bu süre içinde ikinci bildirim gitmez. */
 const RING_EVERY = 10 * 60_000;
 const MAX_DEVICES = 10;
+
+/** Bir IP'nin dakikalık payı. Yoklama ve okuma 1 sayılır: aynı ev, okul ya da operatör adresinden çok kişi girebilir. */
+const SHARE = 3000;
+/** Yazan ve yer kaplayan işler paydan daha çok alır; dakikada en çok SHARE / bedel kez yapılabilir. */
+const COST: Record<string, number> = { "POST /api/send/:id": 5, "PUT /api/talk/:id": 5, "POST /api/talk/:id": 50, "POST /api/blob": 50 };
+/** Toplu hesap ve SMS üretimini yavaşlatır. */
+const COST_ACCOUNT = 300;
+const COST_PAGE = 150;
 const SCHEMA = 4;
 /** Teslim izninin türü: arkadaşınki, zili çalan, bağlantılarda duran. */
 const MAIN = 0;
@@ -71,7 +79,7 @@ export interface ServerOptions {
   db?: string;
   /** Yalnızca güvenilir bir ters vekil arkasında aç: IP'yi X-Forwarded-For'un son değerinden okur. */
   trustProxy?: boolean;
-  /** IP başına dakikalık istek sınırı. */
+  /** IP başına dakikalık pay (bkz. SHARE). */
   rateLimit?: number;
   web?: boolean;
   /** Ağ -> düğüm adresi (bkz. nodes.ts). İstekler buradan geçer; düğüm kullanıcının IP'sini görmez. */
@@ -190,7 +198,7 @@ export async function startServer(o: ServerOptions = {}) {
   sweep();
 
   /* IP'ler yalnızca bellekte, her dakika değişen tuzla özetlenmiş halde sayılır. */
-  const limit = o.rateLimit ?? 600;
+  const limit = o.rateLimit ?? SHARE;
   let hits = new Map<string, number>();
   let salt = random(16);
   let nonces = new Set<string>();
@@ -287,7 +295,7 @@ export async function startServer(o: ServerOptions = {}) {
   const api = async (req: Request, path: string, ip: string): Promise<Response> => {
     const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|net|key|page|talk))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
     const id = path.split("/")[3] ?? "";
-    throttle(req, ip, route === "POST /api/blob" ? 10 : 1);
+    throttle(req, ip, COST[route] ?? 1);
 
     switch (route) {
       /* --- Kimliksiz uçlar: kim olduğu bilinmeden çalışır --- */
@@ -421,7 +429,7 @@ export async function startServer(o: ServerOptions = {}) {
       case "POST /api/phone/start": {
         const phone = phoneOf(json(await readBody(req, 1024)).phone);
         if (!o.sendSms) throw new HttpError(503, "Bu sunucuda SMS gönderimi ayarlı değil.");
-        throttle(req, ip, 60);
+        throttle(req, ip, COST_ACCOUNT);
         const hash = phoneHash(phone);
         const last = codes.get(hash);
         if (last && Date.now() - last.sent < CODE_WAIT) throw new HttpError(429, "Yeni kod istemeden önce bir dakika bekle.");
@@ -486,7 +494,7 @@ export async function startServer(o: ServerOptions = {}) {
         if (old?.gone) throw new HttpError(403, "Profil sayfan kurallara aykırı bulunduğu için kaldırıldı.");
         // Geride kalmış bir cihaz yeni sayfanın üstüne eskisini yazmasın.
         if (old && old.rev > (rev as number)) throw new HttpError(409, "Profil başka bir cihazda değişti.");
-        if (!old) throttle(req, ip, 30);
+        if (!old) throttle(req, ip, COST_PAGE);
         const bytes = unb64(data);
         makeRoom(bytes.length);
         db.transaction(() => {
@@ -517,7 +525,7 @@ export async function startServer(o: ServerOptions = {}) {
       case "PUT /api/locker": {
         const body = await readBody(req, 2048);
         const key = auth(req, path, body);
-        throttle(req, ip, 30);
+        throttle(req, ip, COST_PAGE);
         db.query("INSERT INTO locker (id, day, data) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, data = excluded.data").run(key, today(), body);
         return Response.json({ ok: true });
       }
@@ -574,7 +582,7 @@ export async function startServer(o: ServerOptions = {}) {
         const box = unb64(key);
         if (box.length !== BOX_KEY) throw new HttpError(400, "Geçersiz istek.");
         // Numarasız hesap da açılabilir; toplu üretimi yavaşlatmak için pahalı sayılır.
-        if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(mb)) throttle(req, ip, 60);
+        if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(mb)) throttle(req, ip, COST_ACCOUNT);
         db.transaction(() => {
           db.query("INSERT INTO mailbox (id, day, key) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, key = excluded.key").run(mb, today(), box);
           // Eski anahtar kısa süre daha geçerli kalır: iki arkadaş aynı anda yenilerse birbirine ulaşabilsin.

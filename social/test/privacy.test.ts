@@ -126,9 +126,14 @@ test("kelime tuzağı ve izleme kodları: cüzdan kelimeleri gönderilemez, bağ
   expect(cleanLinks("https://a.com/?gclid=1#yer ve https://b.com/?q=1")).toBe("https://a.com/#yer ve https://b.com/?q=1");
   // Kiril а ile yazılmış sahte adres olduğu gibi görünmez
   expect(splitLinks("(https://аpple.com/x)").map((p) => p.text)).toEqual(["(", "xn--pple-43d.com/x", ")"]);
-  // Aynı adı kullanan yabancı fark edilir
-  expect(F.namesake(b.state, "yabancı", "DENİZ ")?.name).toBe("Deniz");
+  // Aynı adı ya da göze aynı görünenini kullanan yabancı fark edilir
+  for (const name of ["DENİZ ", "Denız", "D\u0435niz", "Den\u0456z", "Deniz\u200b", "\uff24eniz", "D-e-n-i-z", "Denlz"]) expect(F.namesake(b.state, "yabancı", name)?.name).toBe("Deniz");
+  for (const name of ["Denizhan", "Derin", "\u2605"]) expect(F.namesake(b.state, "yabancı", name)).toBeUndefined();
   expect(F.namesake(b.state, a.keys.id, "Deniz")).toBeUndefined();
+  // Görünmeyen ve yazının yönünü çeviren karakterler ad ya da söz sayılmaz; emoji ve satır sonu bozulmaz
+  for (const v of ["\u202e\u0000", "\u3164", "\u200d\u200d", "\ufe0f", " \n ", "\u2800"]) expect(S.clean(v, 40)).toBe("");
+  expect(S.clean("\u202ezineD\u3164", 40)).toBe("zineD");
+  for (const v of ["bir\niki", "👨\u200d👩\u200d👧 ❤\ufe0f 🇹🇷", "سلام"]) expect(S.clean(v, 40)).toBe(v);
 });
 
 test("grup: üye bildirir, yalnızca sahibi herkesten kaldırır", async () => {

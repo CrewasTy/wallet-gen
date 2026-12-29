@@ -451,7 +451,14 @@ export function bellFor(s: State, { card, msg }: OutItem): string | undefined {
   return ["dm", "ginvite", "gjoin", "gpay", "jask", "jstep"].includes(msg.t) || (msg.t === "note" && rings(msg.b)) || post?.from === card.sign ? c.bell : undefined;
 }
 
-export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+/** Yazının yönünü çeviren karakterler ve harf sayılan boşluklar: bir adı ya da cümleyi olduğundan başka gösterirler. */
+const TRICKS = /(?![\n\t])\p{Cc}|[\u202a-\u202e\u2066-\u2069\u115f\u1160\u3164\uffa0\u2800]/gu;
+const VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+/** Yazılan ya da başkasından gelen metnin saklanan hâli; görünen bir şey yoksa boştur. */
+export const clean = (v: unknown, max: number) => {
+  const text = typeof v === "string" ? v.replace(TRICKS, "").trim().slice(0, max).trimEnd() : "";
+  return VISIBLE.test(text) ? text : "";
+};
 
 /** Gönderilecek metin: bağlantılardaki izleme kodları atılır, cüzdan ve kurtarma kelimeleri durdurulur. */
 export function compose(raw: string, max: number): string {

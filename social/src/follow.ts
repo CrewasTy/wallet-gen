@@ -6,7 +6,7 @@ import { endOrders } from "./jobs";
 import { type PageData, myPage } from "./page";
 import { type Contact, MAX_NAME, type State, cardOf, clean, dropOrphans, get, imageFrom, live, myDoor, queue, tick, tomb } from "./state";
 import { addNews } from "./talk";
-import { plainName } from "./text";
+import { lookOf } from "./text";
 
 /** Paylaşım her takipçiye ayrı ayrı mühürlenip gittiği için sınırlıdır. */
 export const MAX_FANS = 1000;
@@ -26,7 +26,8 @@ export const asking = (s: State) => live(s.contacts).filter(([, c]) => c.fan ===
 export function namesake(s: State, id: string, name: string): Contact | undefined {
   const own = get(s.contacts, id);
   if (own?.follow === "on") return undefined;
-  return live(s.contacts).find(([x, c]) => x !== id && (c.follow === "on" || (c.fan === "on" && own?.fan !== "on")) && plainName(c.name) === plainName(name))?.[1];
+  const look = lookOf(name);
+  return live(s.contacts).find(([x, c]) => x !== id && (c.follow === "on" || (c.fan === "on" && own?.fan !== "on")) && lookOf(c.name) === look)?.[1];
 }
 
 /** Kaydı değiştirir. İki cihaz birleşirken her yön kendi zamanıyla karşılaştırılır (bkz. state.ts `mergeContact`). */

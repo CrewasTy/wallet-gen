@@ -313,3 +313,16 @@ test("bozuk mesajlar hesabı ve ekranda gösterilenleri bozmaz", async () => {
   expect(Object.keys(KINDS).filter((t) => !seen.has(t))).toEqual(["bilinmeyen", "__proto__x"]);
   expect([...errors]).toEqual([]);
 });
+
+test("bir adres sunucuyu tüketemez: okumaya yer çok, hesap açmaya azdır; başka adres etkilenmez", async () => {
+  const w = await world({ rateLimit: undefined, trustProxy: true });
+  let opened = 0;
+  while (opened < 20 && (await w.user(`Kişi ${opened}`).then(() => true, () => false))) opened++;
+  expect(opened).toBeGreaterThan(3);
+  expect(opened).toBeLessThan(10);
+  const read = async (ip: string) => (await fetch(`${w.srv.url}/api/config`, { headers: { "x-forwarded-for": ip } })).status;
+  for (let i = 0; i < 15; i++) expect(new Set(await Promise.all(Array.from({ length: 200 }, () => read("10.0.0.1"))))).toEqual(new Set([200]));
+  expect(await read("10.0.0.1")).toBe(429);
+  expect(await read("10.0.0.2")).toBe(200);
+  await w.srv.stop();
+});

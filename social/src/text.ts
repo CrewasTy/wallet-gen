@@ -55,6 +55,11 @@ export function hasSecretWords(text: string): boolean {
   return false;
 }
 
-/** Karşılaştırma için sadeleştirilmiş ad: "DENİZ", "deniz " ve "Denız" aynı sayılır. */
+/** Aramada kullanılan sade ad: "DENİZ", "deniz " ve "Denız" aynı sayılır. */
 export const plainName = (name: string) =>
   name.toLocaleLowerCase("tr").replaceAll("ı", "i").normalize("NFKD").replace(/[^\p{L}\p{N}]/gu, "");
+
+/** Göze aynı görünen harfler, ikişer ikişer: Kiril ve Yunan harfleri, l ile I, 0 ile O. */
+const TWINS = new Map("аaвbсcԁdеeһhнhіiјjкkмmоoрpԛqѕsтtуyхxԝwαaβbεeζzηhιiκkμmνnοoρpτtυyχxli1i0o".match(/../gu)!.map((x) => [x[0]!, x[1]!]));
+/** Göze aynı görünen adlar aynı sonucu verir; taklitleri bulmak içindir. */
+export const lookOf = (name: string) => plainName(name).replace(/./gu, (x) => TWINS.get(x) ?? x).replaceAll("rn", "m") || name.trim();
