@@ -143,7 +143,7 @@ Bu sürüm **bağımsız bir güvenlik denetiminden geçmedi**. Hayati risk taş
 - **Panik parolası** o cihazdaki gerçek kaydı siler. Cihazın kopyası önceden alınmışsa işe yaramaz.
 - **Silme iyi niyete dayanır.** Alıcı ekran görüntüsü alabilir ya da değiştirilmiş bir istemci kullanabilir.
 - **Sunucu eski kasayı geri verebilir.** İçeriği değiştiremez, ama kasanın önceki bir sürümünü sunabilir.
-- **Kasa sınırı 30 MB.** Dolarsa önce başkalarından gelen en eski içerik silinir.
+- **Kasa sınırı 30 MB.** Dolarsa en çok yer kaplayan kişi ya da gruptan gelenlerin en eskileri silinir. Kendi yazdıkların silinmez.
 - **Bir yıl girilmeyen hesaplar** sunucudan silinir.
 
 ## Herkese açmadan önce

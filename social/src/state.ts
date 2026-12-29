@@ -1,16 +1,17 @@
 // Hesabın tüm durumu: cihazda bellekte, sunucuda yalnızca şifreli kasa olarak durur.
 // Her kayıt "son yazan kazanır" ile birleşir; böylece aynı hesap birden çok cihazda çalışır.
-import { type Group, type Join, type Pref, applyGroup, cutTies, memberOf, peersOf } from "./groups";
-import { type Job, type Order, type Step, applyJob, canSee, endOrders } from "./jobs";
+import { type Group, type Join, type Pref, announceLate, applyGroup, cutTies, infoFor, memberOf, peersOf } from "./groups";
+import { type Job, type Order, type Step, applyJob, canSee, endOrders, jobFor } from "./jobs";
 import { type Card, type Keys, type Message, b64, bare, boxPrint, isCard, isToken, newId, random } from "./crypto";
 import { DEFAULT_LOOK, type Look, ebruOf } from "./look";
 import { cleanLinks, hasSecretWords, plainName } from "./text";
 
 export const DAY = 86_400_000;
+const HOUR = 3_600_000;
 /** İçeriğin ömrü, gün olarak. 0: kullanıcı silene kadar durur. */
 export const FOREVER = 0;
 const MAX_DAYS = 3650;
-/** Kasa bu boyutu aşarsa başkalarından gelen en eski içerik silinir. */
+/** Kasa bu boyutu aşarsa `serialize` yer açar. */
 const MAX_STATE = 30 * 1024 * 1024;
 const validDays = (d: unknown): d is number => typeof d === "number" && d >= 0 && d <= MAX_DAYS;
 const expiry = (from: number, days: number) => (days === FOREVER ? 0 : from + days * DAY);
@@ -22,6 +23,10 @@ export const MAX_TEXT = 4000;
 export const MAX_NAME = 40;
 const TOMB_DAYS = 90;
 const OUTBOX_DAYS = 14;
+/** Gönderilmiş kaydın izi. Öbür cihaz bu sürede eşitlenmezse mesaj bir kez daha gider; alıcı yineleneni yok sayar. */
+const SENT_DAYS = 2;
+/** Yanıt bekleyen arkadaşlık isteği en çok bu kadar birikir. */
+const MAX_REQUESTS = 200;
 /** Sunucu zarfı 30 gün tutar; bundan eskisi ancak yeniden oynatılmış olabilir. */
 const STALE_DAYS = 60;
 
@@ -60,6 +65,8 @@ export interface Post extends Rec {
   ts: number;
   text: string;
   exp: number;
+  /** Süreyi son değiştiren mesajın zamanı; eskisi yeniden oynatılıp süreyi uzatamasın. */
+  et?: number;
   img?: ImageRef;
   /** Yazı karesinin zemini (bkz. look.ts). Yoksa paylaşanın rengi kullanılır. */
   bg?: string;
@@ -221,11 +228,12 @@ export function merge(a: State, b: State): State {
 
 /** Süresi dolanları siler. Bir şey değiştiyse true döner. */
 export function prune(s: State, now = Date.now()): boolean {
-  let changed = false;
+  let changed = dropOrphans(s);
   const kill = (map: Record<string, any>, id: string) => {
     tomb(map, id, now);
     changed = true;
   };
+  if (announceLate(s, now)) changed = true;
   for (const [id, p] of live(s.posts)) if (expired(p.exp, now)) kill(s.posts, id);
   for (const [id, d] of live(s.dms)) if (expired(d.exp, now)) kill(s.dms, id);
   for (const m of ["replies", "reacts", "reports"] as const)
@@ -235,27 +243,98 @@ export function prune(s: State, now = Date.now()): boolean {
   for (const [id, o] of live(s.outbox)) if (o.u < now - OUTBOX_DAYS * DAY) kill(s.outbox, id);
   for (const m of MAPS)
     for (const [id, r] of Object.entries(s[m]))
-      if ((r as Rec).del && r.u < now - (m === "outbox" ? OUTBOX_DAYS : TOMB_DAYS) * DAY) {
+      if ((r as Rec).del && r.u < now - (m === "outbox" ? SENT_DAYS : TOMB_DAYS) * DAY) {
         delete s[m][id];
         changed = true;
       }
   return changed;
 }
 
-/** Kasayı metne çevirir; sınırı aşıyorsa başkalarından gelen en eski içerikten başlayarak yer açar. */
+/** Bağımız kalmayan kişiden ya da çıktığımız gruptan kalanları siler. İz bırakmaz, çünkü her cihaz aynı kuralla aynı sonuca varır;
+    böylece mesaj yağdıran biri engellenince geriye yer tutan bir şey kalmaz. */
+export function dropOrphans(s: State): boolean {
+  const known = new Map<string, boolean>();
+  const tied = (person: string, group?: string) => {
+    const key = `${group}.${person}`;
+    let ok = known.get(key);
+    if (ok === undefined) {
+      const g = group ? get(s.groups, group) : undefined;
+      const inside = g?.status === "owner" || g?.status === "member";
+      // `solo` grupta üye öbür üyeleri görmez; onların önceki paylaşımları durur.
+      ok = !get(s.blocked, person) && (group ? inside && ((g!.solo && g!.status === "member") || g!.members.some((m) => m.sign === person)) : !!get(s.contacts, person));
+      known.set(key, ok);
+    }
+    return ok;
+  };
+  let changed = false;
+  const sweep = <T extends Rec>(map: Record<string, T>, keep: (r: T) => boolean) => {
+    for (const [id, r] of live(map))
+      if (!keep(r)) {
+        delete map[id];
+        changed = true;
+      }
+  };
+  sweep(s.posts, (p) => (p.to && !p.group) || tied(p.from, p.group));
+  sweep(s.dms, (d) => tied(d.peer));
+  sweep(s.replies, (r) => tied(r.peer, r.group));
+  return changed;
+}
+
+/** Yer açmak için vazgeçilebilecek bir parça. */
+interface Piece {
+  /** Kimin yığınında: arkadaş, grup ya da arkadaş olmayan herkes. Silinmiş kayıtların izleri ayrı bir yığındır. */
+  pile: string;
+  /** Aynı yığında önce küçük olanlar gider: 0 içerik, 1 davet, vitrin ve bitmiş iş, 2 süren iş ve bekleyen gönderi. */
+  rank: number;
+  ts: number;
+  size: number;
+  drop: () => void;
+}
+function pieces(s: State): Piece[] {
+  const out: Piece[] = [];
+  const now = tick();
+  const pileOf = (person: string) => (get(s.contacts, person) ? person : "*");
+  const add = (map: Record<string, any>, id: string, pile: string, rank: number, ts: number, extra = 0) =>
+    out.push({ pile, rank, ts, size: JSON.stringify(map[id]).length + extra, drop: () => tomb(map, id, now) });
+  for (const [id, p] of live(s.posts)) if (!p.to) add(s.posts, id, p.group ?? pileOf(p.from), 0, p.ts);
+  for (const [id, d] of live(s.dms)) if (!d.mine) add(s.dms, id, pileOf(d.peer), 0, d.ts);
+  for (const [id, r] of live(s.replies)) if (!r.mine) add(s.replies, id, r.group ?? pileOf(r.peer), 0, r.ts);
+  const weight = new Map<string, number>();
+  const closed = new Set<string>();
+  for (const [id, x] of live(s.steps)) {
+    const o = get(s.orders, x.order);
+    if (o && !x.mine && x.t === "say") add(s.steps, id, pileOf(o.peer), 0, x.ts);
+    else weight.set(x.order, (weight.get(x.order) ?? 0) + JSON.stringify(x).length);
+    if (x.t === "end" || x.t === "done") closed.add(x.order);
+  }
+  for (const [id, o] of live(s.orders)) add(s.orders, id, pileOf(o.peer), closed.has(id) ? 1 : 2, o.ts, weight.get(id));
+  for (const [id, j] of live(s.jobs)) if (!j.sent) add(s.jobs, id, pileOf(j.from), 1, j.ts);
+  for (const [id, g] of live(s.groups)) if (g.status === "invited" || g.status === "closed") add(s.groups, id, pileOf(g.owner), 1, g.u);
+  for (const [id, o] of live(s.outbox)) add(s.outbox, id, pileOf(o.card.sign), 2, o.u);
+  for (const m of ["posts", "dms", "replies", "reacts", "steps", "orders", "jobs", "groups", "joins", "reports", "outbox"] as const)
+    for (const [id, r] of Object.entries<Rec>(s[m])) if (r.del) out.push({ pile: "", rank: 0, ts: r.u, size: 60, drop: () => void delete s[m][id] });
+  return out;
+}
+
+/** Kasayı metne çevirir. Sınırı aşıyorsa en çok yer kaplayan kişi ya da gruptan gelenlerin en eskilerinden vazgeçer;
+    böylece biri seni mesaja boğarak hesabını kilitleyemez, başkalarının yazdıklarını da sildiremez. */
 export function serialize(s: State, max = MAX_STATE): string {
   let json = JSON.stringify(s);
   // UTF-8'de bir karakter en çok 3 bayttır; kısa metinde ayrıca saymaya gerek yok.
   const size = () => (json.length * 3 <= max ? 0 : new TextEncoder().encode(json).length);
   while (size() > max) {
-    const now = Date.now();
-    const old = [
-      ...live(s.posts).filter(([, p]) => !p.to).map(([id, p]) => ({ map: s.posts as Record<string, any>, id, ts: p.ts })),
-      ...live(s.dms).filter(([, d]) => !d.mine).map(([id, d]) => ({ map: s.dms as Record<string, any>, id, ts: d.ts })),
-      ...live(s.steps).filter(([, x]) => !x.mine && x.t === "say").map(([id, x]) => ({ map: s.steps as Record<string, any>, id, ts: x.ts })),
-    ].sort((a, b) => a.ts - b.ts);
-    if (!old.length) throw new Error("Hesap alanın doldu. Yer açmak için eski paylaşımlarını sil.");
-    for (const o of old.slice(0, Math.ceil(old.length / 5))) tomb(o.map, o.id, now);
+    const piles = new Map<string, { size: number; list: Piece[] }>();
+    for (const p of pieces(s)) {
+      const pile = piles.get(p.pile) ?? { size: 0, list: [] };
+      pile.size += p.size;
+      pile.list.push(p);
+      piles.set(p.pile, pile);
+    }
+    const [top] = [...piles.values()].sort((a, b) => b.size - a.size);
+    if (!top) throw new Error("Hesap alanın doldu. Yer açmak için eski paylaşımlarını sil.");
+    const list = top.list.sort((a, b) => a.rank - b.rank || a.ts - b.ts).filter((p, _, all) => p.rank === all[0]!.rank);
+    for (const p of list.slice(0, Math.ceil(list.length / 5))) p.drop();
+    prune(s);
     json = JSON.stringify(s);
   }
   return json;
@@ -267,10 +346,23 @@ let lastTs = 0;
 /** Aynı milisaniyedeki mesajlar da sıralı kalsın. */
 export const tick = () => (lastTs = Math.max(Date.now(), lastTs + 1));
 
-export function queue(s: State, card: Card, t: string, b: unknown, id = newId()): string {
-  const ts = tick();
-  s.outbox[newId()] = { u: ts, card: bare(card), msg: { id, t, ts, b } };
+/** Gönderilecekler kutusuna koyar; sıra `msg.ts`e göredir. Aynı `slot`ta bekleyen varsa yerini alır ve onun sırasında kalır. */
+export function queue(s: State, card: Card, t: string, b: unknown, id = newId(), slot = newId()): string {
+  const now = tick();
+  const ts = get(s.outbox, slot)?.msg.ts ?? now;
+  s.outbox[slot] = { u: Math.max(now, (s.outbox[slot]?.u ?? 0) + 1), card: bare(card), msg: { id, t, ts, b } };
   return id;
+}
+/** Henüz gitmemiş gönderiyi geri çeker. */
+export const unqueue = (s: State, slot: string) => {
+  if (get(s.outbox, slot)) tomb(s.outbox, slot, tick());
+};
+
+/** Grup ve vitrin bilgisi gönderilirken son haliyle doldurulur: beklerken kutuda yer kaplamaz, eskisi gitmez. Artık gerekmiyorsa undefined. */
+export function fill(s: State, k: Keys, { card, msg }: OutItem): OutItem["msg"] | undefined {
+  const { g, j } = msg.b as { g: string; j: string };
+  const b = msg.t === "ginfo" ? infoFor(s, g, card.sign) : msg.t === "job" ? jobFor(s, k, j, card.sign) : msg.b;
+  return b && { ...msg, b };
 }
 
 /** Kişinin bilinen en yeni teslim bilgisi: arkadaş, ortak grup üyesi ya da birlikte iş yaptığımız biri. */
@@ -358,9 +450,7 @@ function forget(s: State, id: string, now: number) {
   tomb(s.contacts, id, now, { epoch: s.contacts[id]?.epoch ?? 0 });
   for (const [cid, c] of live(s.circles))
     if (c.members.includes(id)) s.circles[cid] = { ...c, u: now, members: c.members.filter((m) => m !== id) };
-  for (const [pid, p] of live(s.posts)) if (p.from === id && !p.group) tomb(s.posts, pid, now);
-  for (const [did, d] of live(s.dms)) if (d.peer === id) tomb(s.dms, did, now);
-  for (const [rid, r] of live(s.replies)) if (r.peer === id && !r.group) tomb(s.replies, rid, now);
+  dropOrphans(s);
   for (const [rid, r] of live(s.reacts)) if (r.from === id) tomb(s.reacts, rid, now);
   for (const [oid, o] of live(s.outbox)) if (o.card.sign === id) tomb(s.outbox, oid, now);
 }
@@ -574,7 +664,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   if (m.t === "request") {
     if (!isCard(b.card) || b.card.sign !== from || (old && old.epoch >= m.ts)) return;
     // İptal edilmiş bir davetle gelen istekler görünmez.
-    if (!c && (b.inv !== s.token.v || !s.privacy.requests)) return;
+    if (!c && (b.inv !== s.token.v || !s.privacy.requests || live(s.contacts).filter(([, x]) => x.status === "incoming").length >= MAX_REQUESTS)) return;
     if (c && c.box !== b.card.box) return;
     s.contacts[from] = {
       u: Math.max(now, (old?.u ?? 0) + 1),
@@ -612,7 +702,8 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     return;
   }
 
-  if (c.status !== "active") return;
+  // Önceki arkadaşlıktan kalan zarflar yeniden oynatılamaz; pay, karşı tarafın iki cihazı arasındaki saat farkı içindir.
+  if (c.status !== "active" || m.ts < c.epoch - HOUR) return;
   switch (m.t) {
     case "profile": {
       const name = clean(b.name, MAX_NAME);
@@ -632,7 +723,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
       return;
     case "expire": {
       const p = typeof b.id === "string" ? get(s.posts, b.id) : undefined;
-      if (p?.from === from && validExp(b.exp, now)) s.posts[b.id] = { ...p, u: Math.max(now, p.u + 1), exp: b.exp };
+      if (p?.from === from) expireAt(s, b.id, b.exp, m.ts, now);
       return;
     }
     case "seen":
@@ -677,6 +768,12 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
       return;
     }
   }
+}
+
+/** Paylaşanın süreyi değiştiren mesajı. */
+export function expireAt(s: State, id: string, exp: unknown, ts: number, now: number) {
+  const p = s.posts[id]!;
+  if (validExp(exp, now) && ts > (p.et ?? 0)) s.posts[id] = { ...p, u: Math.max(now, p.u + 1), exp, et: ts };
 }
 
 /** Gelen görsel bilgisini doğrular; silme anahtarını dışarıda bırakır. */

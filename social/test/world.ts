@@ -1,6 +1,6 @@
 // Testlerin ortak sahnesi: bellek içi sunucu ve hızlı hesap açma.
 import { Client } from "../src/client";
-import { createPhrase, decodeInvite, encodeInvite, lockWithPassword } from "../src/crypto";
+import { type Message, createPhrase, decodeInvite, encodeInvite, lockWithPassword, newId, seal } from "../src/crypto";
 import { type ServerOptions, startServer } from "../src/server";
 import * as S from "../src/state";
 
@@ -33,13 +33,20 @@ export async function world(o: ServerOptions = {}) {
     await a.flush();
     await b.sync();
   };
+  /** Uygulamanın kurallarını atlayan gönderim: karşı tarafın uygulaması değiştirilmiş gibi. Aynı `m` verilirse zarf yeniden oynatılır. */
+  const forge = async (from: Client, to: Client, t: string, b: unknown, m: Partial<Message> = {}) => {
+    const card = S.myCard(to.state, to.keys);
+    const body = seal(from.keys, card, to.keys.box.publicKey, { id: newId(), t, ts: Date.now(), b, ...m });
+    const res = await fetch(`${srv.url}/api/send/${card.mb}`, { method: "POST", body: body as BodyInit, headers: { "x-token": card.token } });
+    if (!res.ok) throw new Error(await res.text());
+  };
   /** Sunucudaki her satırın metin dökümü. */
   const dump = () =>
     srv.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'").all()
       .flatMap(({ name }) => srv.db.query(`SELECT * FROM ${name}`).all() as Record<string, unknown>[])
       .map((r) => Object.values(r).map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString("latin1") : String(v))).join("|"))
       .join("\n");
-  return { srv, sms, nextPhone, confirm, backupOf, user, invite, befriend, dump };
+  return { srv, sms, nextPhone, confirm, backupOf, user, invite, befriend, forge, dump };
 }
 
 export const settle = async (...cs: Client[]) => {

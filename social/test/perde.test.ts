@@ -348,15 +348,20 @@ test("gizlilik: son görülme, okundu bilgisi ve istek kapatma", async () => {
   expect(S.get(a.state.contacts, c.keys.id)).toBeUndefined();
 });
 
-test("kasa dolunca başkalarının en eski içeriği gider, kendi içeriğin kalır", () => {
+test("kasa dolunca en çok yer kaplayanın en eskileri gider; kendi içeriğin ve başkaları kalır", () => {
   const s = S.newState("A");
+  const card = { sign: "", box: "b", mb: "m", token: "t" };
+  for (const id of ["gevezeler", "sessiz"]) s.contacts[id] = { ...card, sign: id, u: 1, name: id, status: "active", reqId: "r", epoch: 0, tokenTs: 0, nameTs: 0 };
   const post = (from: string, ts: number, to?: string[]) => ({ u: ts, from, ts, text: "x".repeat(2000), exp: 0, to });
-  for (let i = 0; i < 50; i++) s.posts[`o${i}`] = post("o", i + 1);
+  for (let i = 0; i < 50; i++) s.posts[`o${i}`] = post("gevezeler", i + 10);
   s.posts.mine = post("ben", 0, []);
+  s.posts.quiet = post("sessiz", 1);
   expect(S.serialize(s, 60_000).length).toBeLessThanOrEqual(60_000);
-  expect(S.get(s.posts, "mine")).toBeDefined();
+  for (const id of ["mine", "quiet", "o49"]) expect(S.get(s.posts, id)).toBeDefined();
   expect(S.get(s.posts, "o0")).toBeUndefined();
-  expect(S.get(s.posts, "o49")).toBeDefined();
+  // Yalnızca kendi içeriğimiz kaldıysa silinmez, söylenir
+  expect(() => S.serialize(s, 1500)).toThrow("doldu");
+  expect(S.get(s.posts, "mine")).toBeDefined();
 });
 
 test("numarasız hesap: 12 ya da 15 kelime, sonradan numara eklenebilir", async () => {
@@ -422,7 +427,14 @@ test("ücretsiz grup: arkadaş olmayanlar katılır, paylaşır, yanıtlar; çı
   await c.mutate((s) => S.rotateToken(s));
   await settle(a, b, c);
   expect(S.cardOf(b.state, c.keys.id)!.token).toBe(c.state.token.v);
+  // Ad değişikliği hemen değil, topluca duyurulur
+  await c.mutate((s) => S.rename(s, "Cemal"));
+  await settle(a, b);
+  expect(G.nameIn(a.state, id, c.keys.id)).toBe("Cemal");
+  expect(G.nameIn(b.state, id, c.keys.id)).toBe("Cem");
   await c.mutate((s) => S.rename(s, "Cemil"));
+  await settle(a);
+  await a.mutate((s) => S.prune(s, Date.now() + 61_000));
   await settle(a, b, c);
   expect(G.nameIn(b.state, id, c.keys.id)).toBe("Cemil");
 

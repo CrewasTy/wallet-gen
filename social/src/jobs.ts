@@ -2,7 +2,7 @@
 // Para uygulamadan geçmez: ödeme taraflar arasında yapılır, burada yalnızca iki tarafta da duran kaydı tutulur.
 import { type Card, type Keys, type Message, b64, bare, newId, signDetached, unb64, utf8, verifyDetached } from "./crypto";
 import { memberOf, nameIn } from "./groups";
-import { type ImageRef, MAX_TEXT, type State, cardOf, clean, compose, friends, get, imageFrom, live, queue, tick, tomb } from "./state";
+import { type ImageRef, MAX_TEXT, type State, cardOf, clean, compose, friends, get, imageFrom, live, queue, tick, tomb, unqueue } from "./state";
 
 export const MAX_TITLE = 80;
 export const MAX_WORK = 1000;
@@ -151,6 +151,18 @@ function reach(s: State, k: Keys, j: Job) {
   return out;
 }
 
+const slotOf = (id: string, person: string) => `${id}.${person}`;
+const asFriend = (s: State, j: Job, p: string) => j.friends && get(s.contacts, p)?.status === "active";
+
+/** Kişiye giden iş bilgisi (bkz. state.ts `fill`). Yalnızca kendisinin de üyesi olduğu gruplar söylenir. */
+export function jobFor(s: State, k: Keys, id: string, person: string) {
+  const j = get(s.jobs, id);
+  const groups = j?.sent && reach(s, k, j).get(person);
+  if (!j || !groups) return undefined;
+  const { rev, title, text, price, days, refs } = j;
+  return { j: id, rev, title, text, price, days, img: imageFrom(j.img), friends: asFriend(s, j, person), groups, refs };
+}
+
 /** Vitrinin son halini ulaşmamış olanlara yollar. Her kayıttan önce çalışır; yeni arkadaş ve üyelere de böyle gider. */
 export function spread(s: State, k: Keys) {
   for (const [id, j] of ownJobs(s)) {
@@ -158,17 +170,15 @@ export function spread(s: State, k: Keys) {
     const sent: Record<string, string> = {};
     let changed = false;
     for (const [p, groups] of to) {
-      // Kişiye yalnızca kendisinin de üyesi olduğu gruplar söylenir.
-      const friend = j.friends && get(s.contacts, p)?.status === "active";
-      sent[p] = [j.rev, friend, ...groups].join();
+      sent[p] = [j.rev, asFriend(s, j, p), ...groups].join();
       if (sent[p] === j.sent![p]) continue;
       changed = true;
-      const { rev, title, text, price, days, refs } = j;
-      queue(s, cardOf(s, p)!, "job", { j: id, rev, title, text, price, days, img: imageFrom(j.img), friends: friend, groups, refs });
+      queue(s, cardOf(s, p)!, "job", { j: id }, newId(), slotOf(id, p));
     }
     for (const p of Object.keys(j.sent!)) {
       if (to.has(p)) continue;
       changed = true;
+      unqueue(s, slotOf(id, p));
       const card = cardOf(s, p);
       if (card) queue(s, card, "jobdel", { j: id });
     }

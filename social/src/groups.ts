@@ -2,13 +2,19 @@
 import { type Card, type Keys, type Message, b64, bare, decodeInvite, encodeInvite, fromUtf8, isCard, isToken, newId, unb64, utf8 } from "./crypto";
 import { ebruFor, isCover } from "./look";
 import {
-  DAY, type ImageRef, MAX_NAME, MAX_POST, type State, bgFrom, cardOf, clean, get, imageFrom, live, myCard, queue, tick, tomb, validExp,
+  DAY, type ImageRef, MAX_NAME, MAX_POST, type State, bgFrom, cardOf, clean, dropOrphans, expireAt, get, imageFrom, live, myCard, queue, tick, tomb, unqueue, validExp,
 } from "./state";
 import type { Price } from "./wallet";
 
 export const MAX_MEMBERS = 100;
 export const MAX_ABOUT = 300;
 export const MAX_NOTE = 120;
+/** Aynı kişiden gelip listede duran davet ve kapanmış grup. */
+const MAX_INVITES = 20;
+/** Onay bekleyen katılım isteği, grup başına. */
+const MAX_WAITING = 200;
+/** Üyelerin ad değişiklikleri toplanıp en çok bu sıklıkla duyurulur. */
+const LATE = 60_000;
 
 /** free: isteyen girer. invite: sahibi davet eder ya da onaylar. fee: havale ya da elden ödenir, sahibi onaylar. paid: kriptoyla ödenir, zincirden doğrulanır. */
 export type Rule = { kind: "free" } | { kind: "invite" } | { kind: "fee"; price: string; how: string } | { kind: "paid"; price: Price };
@@ -35,6 +41,8 @@ export interface Group {
   /** Üye sayısı. `solo` grupta üyenin elindeki liste yalnızca sahibi ve kendisidir. */
   total: number;
   members: Member[];
+  /** Yalnızca sahibinde: üyelere henüz duyurulmamış ilk değişikliğin zamanı. */
+  late?: number;
   status: "owner" | "member" | "invited" | "asked" | "offer" | "paying" | "closed";
   reason?: string;
 }
@@ -124,18 +132,45 @@ const owned = (s: State, id: string) => {
   return g?.status === "owner" ? g : undefined;
 };
 
-/** Grubun son halini tüm üyelere yollar. */
+/** Grubu değiştirir ve son halini tüm üyelere yollar. */
 function publish(s: State, k: Keys, id: string, patch: Partial<Group>) {
   const old = s.groups[id]!;
   const members = (patch.members ?? old.members).map((m) => {
     if (m.sign === k.id) return { ...myCard(s, k), name: s.me.name };
     return { ...bare(cardOf(s, m.sign) ?? m), name: m.name };
   });
-  const g: Group = { ...old, ...patch, members, total: members.length, u: tick(), rev: old.rev + 1 };
-  s.groups[id] = g;
-  const { rev, total, solo, pin } = g;
-  for (const m of members)
-    if (m.sign !== k.id) queue(s, m, "ginfo", { g: id, rev, ...face(g), rule: g.rule, solo, pin, total, members: solo ? [members[0], m] : members });
+  s.groups[id] = { ...old, ...patch, members, total: members.length, u: tick(), rev: old.rev + 1, late: undefined };
+  tellAll(s, id);
+}
+/** Kutuya yalnızca kime haber verileceği yazılır; kalabalık grupta her üyeye ayrı liste biriktirmek hesabı doldururdu. */
+const slotOf = (id: string, person: string) => `${id}.${person}`;
+const tell = (s: State, id: string, to: Card) => queue(s, to, "ginfo", { g: id }, newId(), slotOf(id, to.sign));
+const tellAll = (s: State, id: string) => {
+  const g = s.groups[id]!;
+  for (const m of g.members) if (m.sign !== g.owner) tell(s, id, m);
+};
+/** Üyeye giden grup bilgisi (bkz. state.ts `fill`). */
+export function infoFor(s: State, id: string, person: string) {
+  const g = owned(s, id);
+  const m = g?.members.find((x) => x.sign === person);
+  if (!g || !m) return undefined;
+  const { rev, rule, solo, pin, total, members } = g;
+  return { g: id, rev, ...face(g), rule, solo, pin, total, members: solo ? [members[0], m] : members };
+}
+
+/** Bir üyenin kendi değişikliği. Hemen duyurulmaz; yoksa adını durmadan değiştiren biri sahibine herkese gönderim yaptırırdı. */
+function amend(s: State, id: string, person: string, patch: Partial<Member>, now: number) {
+  const g = s.groups[id]!;
+  s.groups[id] = { ...g, u: tick(), rev: g.rev + 1, late: g.late ?? now, members: g.members.map((m) => (m.sign === person ? { ...m, ...patch } : m)) };
+}
+/** Bekleyen üye değişikliklerini topluca duyurur. */
+export function announceLate(s: State, now: number): boolean {
+  const due = live(s.groups).filter(([, g]) => g.status === "owner" && g.late && g.late < now - LATE);
+  for (const [id, g] of due) {
+    s.groups[id] = { ...g, u: tick(), late: undefined };
+    tellAll(s, id);
+  }
+  return due.length > 0;
 }
 
 /** Grubun dışarıdan görünen yüzü. */
@@ -176,7 +211,10 @@ function admit(s: State, k: Keys, id: string, person: string) {
   s.posts[g.pin!] = { ...p, u: tick(), to: [...(p.to ?? []), person] };
   queue(s, j.card, "post", { text: p.text, exp: p.exp, img: imageFrom(p.img), bg: p.bg, group: id, at: p.ts }, g.pin);
 }
-export const approveJoin = admit;
+export function approveJoin(s: State, k: Keys, id: string, person: string) {
+  if ((owned(s, id)?.members.length ?? 0) >= MAX_MEMBERS) throw new Error(`Grup dolu: en çok ${MAX_MEMBERS} kişi olabilir.`);
+  admit(s, k, id, person);
+}
 
 export function rejectJoin(s: State, id: string, person: string, reason = "denied") {
   const j = get(s.joins, `${id}.${person}`);
@@ -185,19 +223,14 @@ export function rejectJoin(s: State, id: string, person: string, reason = "denie
   queue(s, j.card, "gno", { g: id, reason });
 }
 
-function dropGroupContent(s: State, id: string, person?: string) {
-  const now = tick();
-  for (const [pid, p] of live(s.posts)) if (p.group === id && (!person || p.from === person)) tomb(s.posts, pid, now);
-  for (const [rid, r] of live(s.replies)) if (person && r.group === id && r.peer === person) tomb(s.replies, rid, now);
-}
-
 export function removeMember(s: State, k: Keys, id: string, person: string) {
   const g = owned(s, id);
   const m = g?.members.find((x) => x.sign === person);
   if (!g || !m || person === k.id) return;
+  unqueue(s, slotOf(id, person));
   queue(s, cardOf(s, person) ?? m, "gno", { g: id, reason: "removed" });
   publish(s, k, id, { members: g.members.filter((x) => x.sign !== person) });
-  dropGroupContent(s, id, person);
+  dropOrphans(s);
 }
 
 /** Üye ayrılır; sahibi ayrılırsa grup herkes için kapanır. */
@@ -208,8 +241,8 @@ export function leaveGroup(s: State, k: Keys, id: string) {
     for (const m of g.members) if (m.sign !== k.id) queue(s, cardOf(s, m.sign) ?? m, "gno", { g: id, reason: "gone" });
     for (const [key, j] of live(s.joins)) if (key.startsWith(`${id}.`)) queue(s, j.card, "gno", { g: id, reason: "gone" }), tomb(s.joins, key, tick());
   } else if (g.status !== "closed") queue(s, cardOf(s, g.owner) ?? g.card, "gleave", { g: id });
-  dropGroupContent(s, id);
   tomb(s.groups, id, tick());
+  dropOrphans(s);
 }
 
 /** Engellenen kişiyle ortak grup bağlarını koparır. */
@@ -217,7 +250,6 @@ export function cutTies(s: State, k: Keys, person: string) {
   for (const [id, g] of live(s.groups)) {
     if (g.owner === person) leaveGroup(s, k, id);
     else if (g.status === "owner") rejectJoin(s, id, person), removeMember(s, k, id, person);
-    dropGroupContent(s, id, person);
   }
 }
 
@@ -342,7 +374,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
       // Grubun sahibi kurallara uymayan paylaşımı da kaldırabilir.
       if (target!.from === from || get(s.groups, gid)?.owner === from) tomb(s.posts, about, now);
     } else if (m.t === "expire") {
-      if (target!.from === from && validExp(b.exp, now)) s.posts[about] = { ...target!, u: Math.max(now, target!.u + 1), exp: b.exp };
+      if (target!.from === from) expireAt(s, about, b.exp, m.ts, now);
     } else if (m.t === "react") {
       const key = `${about}.${from}`;
       if ((s.reacts[key]?.u ?? 0) < m.ts) s.reacts[key] = { u: m.ts, post: about, from, on: b.on === true };
@@ -361,7 +393,8 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
 
   if (m.t === "ginvite") {
     const c = get(s.contacts, from);
-    if (c?.status !== "active" || (g && g.status !== "closed")) return true;
+    const idle = live(s.groups).filter(([gid, x]) => gid !== id && x.owner === from && (x.status === "invited" || x.status === "closed")).length;
+    if (c?.status !== "active" || (g && g.status !== "closed") || idle >= MAX_INVITES) return true;
     s.groups[id] = { u: now, ...faceFrom(b, id), owner: from, card: bare(c), rule: { kind: "invite" }, rev: 0, total: 0, members: [], status: "invited" };
     return true;
   }
@@ -373,8 +406,16 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
       if (!isCard(b.card) || b.card.sign !== from || (s.joins[key]?.u ?? 0) >= m.ts && j?.status !== "invited") return true;
       const card = bare(b.card);
       const name = clean(b.name, MAX_NAME) || "İsimsiz";
-      if (g.members.some((x) => x.sign === from)) publish(s, k, id, {}); // kaydını kaybetmiş üye
-      else if (g.members.length >= MAX_MEMBERS) queue(s, card, "gno", { g: id, reason: "full" });
+      const old = g.members.find((x) => x.sign === from);
+      if (old) {
+        // Kaydını kaybetmiş üye: grup ona yeniden anlatılır, yeni teslim anahtarını öbürleri topluca öğrenir.
+        if (old.token !== card.token && (s.peers[from]?.u ?? 0) < m.ts) {
+          s.peers[from] = { u: m.ts, token: card.token };
+          amend(s, id, from, { token: card.token }, now);
+        }
+        tell(s, id, card);
+      } else if (g.members.length >= MAX_MEMBERS || (!j && live(s.joins).filter(([x]) => x.startsWith(`${id}.`)).length >= MAX_WAITING))
+        queue(s, card, "gno", { g: id, reason: "full" }, newId(), `${key}.no`);
       else if (j?.status === "check") return true;
       else {
         const { rule } = g;
@@ -382,7 +423,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
         const costs = !open && (rule.kind === "paid" || rule.kind === "fee");
         s.joins[key] = { u: Math.max(now, (s.joins[key]?.u ?? 0) + 1), card, name, status: costs ? "offered" : "wait", price: rule.kind === "paid" ? rule.price : undefined };
         if (open) admit(s, k, id, from);
-        else if (costs) queue(s, card, "goffer", { g: id, ...face(g), rule });
+        else if (costs) queue(s, card, "goffer", { g: id, ...face(g), rule }, newId(), `${key}.offer`);
       }
     } else if (m.t === "gpay") {
       if (j?.status === "offered" && g.rule.kind === "fee") s.joins[key] = { ...j, u: now, status: "wait", note: clean(b.note, MAX_NOTE) || "Not yazmadı" };
@@ -393,7 +434,8 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
       if (g.members.some((x) => x.sign === from)) publish(s, k, id, { members: g.members.filter((x) => x.sign !== from) });
     } else if (m.t === "gname") {
       const name = clean(b.name, MAX_NAME);
-      if (name && g.members.some((x) => x.sign === from)) publish(s, k, id, { members: g.members.map((x) => (x.sign === from ? { ...x, name } : x)) });
+      const old = g.members.find((x) => x.sign === from);
+      if (name && old && old.name !== name) amend(s, id, from, { name }, now);
     } else if (m.t === "greport") {
       const p = typeof b.post === "string" ? get(s.posts, b.post) : undefined;
       if (p?.group === id && g.members.some((x) => x.sign === from)) s.reports[`${b.post}.${from}`] = { u: now, group: id, post: b.post, from, why: clean(b.why, MAX_ABOUT) };
@@ -405,21 +447,23 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
   if (!g || from !== g.owner) return true;
   const u = Math.max(now, g.u + 1);
   if (m.t === "ginfo") {
+    // Daveti kabul etmeden kimse üye yapılamaz.
+    if (!["asked", "offer", "paying", "member"].includes(g.status)) return true;
     if (!Number.isInteger(b.rev) || b.rev <= g.rev || !isRule(b.rule) || !Array.isArray(b.members) || b.members.length > MAX_MEMBERS * 2) return true;
     const members = (b.members as any[]).filter(isCard).map((x: any) => ({ sign: x.sign, box: x.box, mb: x.mb, token: x.token, name: clean(x.name, MAX_NAME) || "İsimsiz" }));
     if (!members.some((x) => x.sign === k.id)) return true;
-    const solo = b.solo === true;
-    // `solo` grupta listede olmamak çıkarılmak demek değildir.
-    if (!solo) for (const old of g.members) if (!members.some((x) => x.sign === old.sign)) dropGroupContent(s, id, old.sign);
     s.groups[id] = {
-      ...g, u, rev: b.rev, ...faceFrom(b, id), rule: b.rule, solo, pin: typeof b.pin === "string" ? b.pin : undefined,
+      ...g, u, rev: b.rev, ...faceFrom(b, id), rule: b.rule, solo: b.solo === true, pin: typeof b.pin === "string" ? b.pin : undefined,
       total: Number.isInteger(b.total) && b.total > 0 ? b.total : members.length, members, status: "member", reason: undefined,
     };
+    dropOrphans(s);
   } else if (m.t === "goffer") {
     if (g.status === "asked" && isRule(b.rule) && (b.rule.kind === "paid" || b.rule.kind === "fee")) s.groups[id] = { ...g, u, ...faceFrom(b, id), rule: b.rule, status: "offer" };
   } else if (m.t === "gno") {
-    dropGroupContent(s, id);
+    // Yeni istekten önce yola çıkmış "çıkarıldın" bilgisi isteği kapatmasın.
+    if (g.status === "asked" && b.reason === "removed") return true;
     s.groups[id] = { ...g, u, members: [], status: "closed", reason: clean(b.reason, 20) };
+    dropOrphans(s);
   }
   return true;
 }

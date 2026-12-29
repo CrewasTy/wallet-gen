@@ -7,7 +7,7 @@ import * as J from "../src/jobs";
 import * as S from "../src/state";
 import { settle, texts, world } from "./world";
 
-const { srv, user, befriend, dump } = await world();
+const { srv, user, befriend, forge, dump } = await world();
 afterAll(() => srv.stop());
 
 const DRAFT: J.JobDraft = { title: "Logo tasarımı", text: "Üç taslak, iki düzeltme.", price: "3.000 TL", days: 7, friends: true, groups: [] };
@@ -63,6 +63,20 @@ test("vitrin yalnızca seçilenlere gider, yeni gelene ve çıkana göre güncel
   expect(dump()).not.toContain("Site kurulumu");
   await expect(put(ada, { friends: false })).rejects.toThrow("Kimlerin");
   await expect(put(ada, { price: " " })).rejects.toThrow("ücret");
+});
+
+test("bağlantı yokken değiştirilen vitrin herkese son haliyle ulaşır", async () => {
+  const [ada, bora, cem] = await Promise.all([user("Ada"), user("Bora"), user("Cem")]);
+  await befriend(ada, bora);
+  const g = await group(ada, {}, cem);
+  await settle(ada, bora, cem);
+  ada.flush = async () => {};
+  const job = await put(ada);
+  await put(ada, { friends: false, groups: [g] }, job);
+  await put(ada, { title: "Son hali" }, job);
+  delete (ada as Partial<Client>).flush;
+  await settle(ada, bora, cem);
+  expect([seen(bora), seen(cem)]).toEqual([["Son hali"], []]);
 });
 
 test("iş baştan sona: teklif, değişiklik, ödeme, düzeltme, onay ve referans iki tarafta aynı", async () => {
@@ -144,7 +158,6 @@ test("uydurma referans, çalınmış iş kimliği ve yetkisiz adım kabul edilme
   const o = await bora.mutate((s) => J.askFor(s, job, "Logo"));
   await settle(bora, ada);
 
-  const send = (from: Client, to: Client, t: string, b: unknown) => from.mutate((s) => S.queue(s, S.cardOf(s, to.keys.id)!, t, b));
   const at = Date.now();
   const sign = (c: Client, seller: string, text: string) => b64(signDetached(utf8(JSON.stringify(["perde-referans-v1", seller, at, "Logo", text])), c.keys.sign.secretKey));
   const own = { by: ada.keys.id, at, title: "Logo", text: "Harika", sig: sign(ada, ada.keys.id, "Harika") };
@@ -152,22 +165,22 @@ test("uydurma referans, çalınmış iş kimliği ve yetkisiz adım kabul edilme
   const good = { by: cem.keys.id, at, title: "Logo", text: "Harika", sig: sign(cem, ada.keys.id, "Harika") };
   // Yorumun kötü ilk satırı başlığa kaydırılamaz
   const shifted = { by: cem.keys.id, at, title: "Logo\nGeç geldi.", text: "Ama güzel.", sig: sign(cem, ada.keys.id, "Geç geldi.\nAma güzel.") };
-  await send(ada, bora, "job", { j: job, rev: 9, ...DRAFT, refs: [own, edited, shifted, good] });
+  await forge(ada, bora, "job", { j: job, rev: 9, ...DRAFT, refs: [own, edited, shifted, good] });
   await settle(ada, bora);
   expect(bora.state.jobs[job]!.refs).toEqual([good]);
 
   // Cem, Ada'nın işini değiştiremez, kaldıramaz ve Bora ile Ada'nın anlaşmasına karışamaz
-  await send(cem, ada, "job", { j: job, rev: 99, ...DRAFT, title: "Ele geçirildi" });
-  await send(cem, ada, "jobdel", { j: job });
-  await send(cem, ada, "jstep", { o, t: "end" });
-  await send(bora, ada, "jstep", { o, t: "got", re: o });
-  await send(bora, ada, "jstep", { o, t: "yes", re: "x".repeat(22) });
+  await forge(cem, ada, "job", { j: job, rev: 99, ...DRAFT, title: "Ele geçirildi" });
+  await forge(cem, ada, "jobdel", { j: job });
+  await forge(cem, ada, "jstep", { o, t: "end" });
+  await forge(bora, ada, "jstep", { o, t: "got", re: o });
+  await forge(bora, ada, "jstep", { o, t: "yes", re: "x".repeat(22) });
   await settle(cem, bora, ada);
   expect(ada.state.jobs[job]!.title).toBe("Logo tasarımı");
   expect(J.dealOf(ada.state, o).steps).toHaveLength(1);
 
   // Olmayan bir tarih karşı tarafın sayfasını bozamaz
-  await send(ada, bora, "jstep", { o, t: "offer", terms: { work: "Logo", price: "1", due: "9999-99-99" } });
+  await forge(ada, bora, "jstep", { o, t: "offer", terms: { work: "Logo", price: "1", due: "9999-99-99" } });
   await settle(ada, bora);
   expect(J.dealOf(bora.state, o).offer![1].terms!.due).toBe("");
 });

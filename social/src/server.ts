@@ -475,7 +475,8 @@ export async function startServer(o: ServerOptions = {}) {
         const mb = auth(req, path, new Uint8Array());
         known(mb);
         if (!req.headers.has("x-away")) hush(mb);
-        const rows = db.query<{ id: number; data: Uint8Array }, [string]>("SELECT id, data FROM envelope WHERE mb = ? ORDER BY id LIMIT 101").all(mb);
+        const after = Number(req.headers.get("x-after")) || 0;
+        const rows = db.query<{ id: number; data: Uint8Array }, [string, number]>("SELECT id, data FROM envelope WHERE mb = ? AND id > ? ORDER BY id LIMIT 101").all(mb, after);
         const version = db.query<{ version: number }, [string]>("SELECT version FROM vault WHERE mb = ?").get(mb)?.version ?? 0;
         return Response.json({ version, more: rows.length > 100, items: rows.slice(0, 100).map((r) => ({ id: r.id, d: b64(r.data) })) });
       }

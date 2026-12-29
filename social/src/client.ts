@@ -6,8 +6,8 @@ import {
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
 import { endOrders, ownJobs, spread } from "./jobs";
 import {
-  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, bellFor, cardOf, friends, live, merge, myCard, newState, prune, queue, serialize,
-  setBell, setLocker, setLook, setPhone, setPrivacy, upgrade,
+  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, bellFor, cardOf, fill, friends, live, merge, myCard, newState, prune, queue, serialize,
+  setBell, setLocker, setLook, setPhone, setPrivacy, tomb, upgrade,
 } from "./state";
 import type { Price } from "./wallet";
 
@@ -39,6 +39,8 @@ export interface ServerView {
 export type Verify = (price: Price, hash: string, text: string, sig: string) => Promise<boolean | null>;
 
 const SEEN_EVERY = 15 * 60_000;
+/** Bu kadar mesajda bir kasa kaydedilir. Uzun aradan sonra her sayfada bütün kasayı yüklemek gerekmesin. */
+const SAVE_EVERY = 1000;
 /** Cüzdanla giriş kaydı iki yıl kullanılmazsa silinir. Rastgele bir anda, ortalama birkaç saatlik kullanımda bir yenilenir. */
 const LOCKER_ODDS = 1 / 3000;
 
@@ -248,8 +250,9 @@ export class Client {
     try {
       await this.exclusive(async () => {
         if (!this.registered) await this.persist();
+        let taken: number[] = [];
         for (let more = true; more; ) {
-          const box = await this.signed("GET", "/api/inbox", undefined, here ? {} : { "x-away": "1" });
+          const box = await this.signed("GET", "/api/inbox", undefined, { "x-after": String(taken.at(-1) ?? 0), ...(!here && { "x-away": "1" }) });
           const { version, items, more: rest } = (await box.json()) as {
             version: number; items: { id: number; d: string }[]; more: boolean;
           };
@@ -269,9 +272,12 @@ export class Client {
           if (prune(this.state)) this.dirty = true;
           if (items.length) this.dirty = changed = true;
           if (changed || this.dirty) this.onChange();
-          await this.persist();
-          if (items.length) await this.signed("POST", "/api/ack", utf8(JSON.stringify(items.map((i) => i.id))));
+          taken.push(...items.map((i) => i.id));
           more = rest;
+          if (more && taken.length < SAVE_EVERY) continue;
+          await this.persist();
+          if (taken.length) await this.signed("POST", "/api/ack", utf8(JSON.stringify(taken)));
+          taken = [];
         }
       });
       this.onStatus(true);
@@ -302,12 +308,13 @@ export class Client {
   /** Bekleyen zarfları karışık alıcı sırasıyla bırakır; aynı alıcıya gidenlerin sırası korunur. */
   private async deliver() {
     const failed = new Set<string>();
-    const done = new Set<string>();
+    /** Biten kayıtlar ve bittikleri andaki halleri: o arada yenisi yazıldıysa o da gider. */
+    const done = new Map<string, number>();
     while (!this.closed) {
       const heads = new Map<string, [string, OutItem]>();
-      for (const e of live(this.state.outbox).sort((x, y) => x[1].u - y[1].u)) {
+      for (const e of live(this.state.outbox).sort((x, y) => x[1].msg.ts - y[1].msg.ts)) {
         const to = e[1].card.sign;
-        if (!done.has(e[0]) && !failed.has(to) && !heads.has(to)) heads.set(to, e);
+        if (done.get(e[0]) !== e[1].u && !failed.has(to) && !heads.has(to)) heads.set(to, e);
       }
       if (!heads.size) break;
       const batch = [...heads.values()];
@@ -317,8 +324,13 @@ export class Client {
       }
       for (const [oid, item] of batch) {
         const card = cardOf(this.state, item.card.sign) ?? item.card;
+        const msg = fill(this.state, this.keys, item);
+        if (!msg) {
+          done.set(oid, item.u);
+          continue;
+        }
         try {
-          const envelope = seal(this.keys, card, await this.boxKeyOf(card), item.msg);
+          const envelope = seal(this.keys, card, await this.boxKeyOf(card), msg);
           const drop = (token: string) => this.request("POST", `/api/send/${card.mb}`, envelope, { "x-token": token });
           const bell = bellFor(this.state, item);
           await drop(bell ?? card.token).catch((e) => {
@@ -326,11 +338,11 @@ export class Client {
             if (bell && e instanceof ApiError && e.status === 403) return drop(card.token);
             throw e;
           });
-          done.add(oid);
+          done.set(oid, item.u);
         } catch (e) {
           if (!(e instanceof ApiError)) this.onStatus(false);
           // Kutu silinmişse tekrar denemenin anlamı yok; diğer hatalar sonraki turda denenir.
-          if (e instanceof ApiError && e.status === 404) done.add(oid);
+          if (e instanceof ApiError && e.status === 404) done.set(oid, item.u);
           else failed.add(card.sign);
         }
         if (this.jitter) await sleep(random(1)[0]! / 256 * this.jitter);
@@ -339,10 +351,7 @@ export class Client {
     if (!done.size) return;
     await this.exclusive(async () => {
       const now = Date.now();
-      for (const id of done) {
-        const u = Math.max(now, (this.state.outbox[id]?.u ?? 0) + 1);
-        this.state.outbox[id] = { u, del: true } as OutItem;
-      }
+      for (const [id, u] of done) if (this.state.outbox[id]?.u === u) tomb(this.state.outbox, id, now);
       this.dirty = true;
       await this.persist();
     });
