@@ -163,7 +163,7 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
           <strong>{name}</strong>
           <small>
             {post.group && !inGroup && <><button type="button" class="link" onClick={() => go("groups", post.group)}>{S.get(s.groups, post.group)?.name}</button> · </>}
-            {inGroup && pinned && <span class="pinned"><Icon name="pin" />Sabit · </span>}
+            {inGroup && pinned && <><span class="pinned"><Icon name="pin" />Sabit</span> · </>}
             {ago(post.ts)}{mine && !post.group && ` · ${post.audience ?? "Tüm arkadaşlar"}`}
           </small>
         </p>

@@ -1,6 +1,6 @@
 // Ebru zeminleri cihazda çizilir: indirilecek görsel yoktur ve aynı tohum herkeste aynı deseni verir.
 // Yöntem "mathematical marbling" (Lu, Jaffer, Jin, 2012): her damla öncekileri iter, tarak ve biz boyayı sürükler.
-import { useEffect, useRef } from "preact/hooks";
+import { useLayoutEffect, useRef } from "preact/hooks";
 import { type Dye, ebruOf } from "../look";
 
 type Drop = { color: string; p: Float32Array };
@@ -105,33 +105,60 @@ function marble({ pattern, colors }: Dye, seed: number, scale: number): Drop[] {
   return all;
 }
 
-function paint(canvas: HTMLCanvasElement, id: string) {
-  const e = ebruOf(id);
-  const { width, height } = canvas.getBoundingClientRect();
-  if (!e || !width) return;
-  const k = Math.min(devicePixelRatio || 1, MAX_SIDE / Math.max(width, height));
-  canvas.width = Math.round(width * k);
-  canvas.height = Math.round(height * k);
-  const side = Math.max(canvas.width, canvas.height);
+function draw({ dye, seed }: { dye: Dye; seed: number }, w: number, h: number) {
+  const canvas = Object.assign(document.createElement("canvas"), { width: w, height: h });
+  const side = Math.max(w, h);
   const g = canvas.getContext("2d")!;
-  g.fillStyle = e.dye.colors[0]!;
-  g.fillRect(0, 0, canvas.width, canvas.height);
-  for (const { color, p } of marble(e.dye, e.seed, side)) {
+  g.fillStyle = dye.colors[0]!;
+  g.fillRect(0, 0, w, h);
+  for (const { color, p } of marble(dye, seed, side)) {
     g.fillStyle = color;
     g.beginPath();
     for (let i = 0; i < p.length; i += 2) g.lineTo(p[i]! * side, p[i + 1]! * side);
     g.fill();
   }
+  return canvas;
 }
+
+/** Çizilmiş desenler: sayfa değişince yeniden çizilmez. Toplamı bu kadar pikseli aşınca en eskisi bırakılır. */
+const MAX_KEPT = 12e6;
+const kept = new Map<string, HTMLCanvasElement>();
+/** Deseni tuvale koyar. `ready`: yalnızca hazırda varsa. */
+function paint(canvas: HTMLCanvasElement, id: string, ready = false): boolean {
+  const e = ebruOf(id);
+  const { width, height } = canvas.getBoundingClientRect();
+  if (!e || !width) return false;
+  const k = Math.min(devicePixelRatio || 1, MAX_SIDE / Math.max(width, height));
+  const [w, h] = [Math.round(width * k), Math.round(height * k)];
+  const key = `${id} ${w} ${h}`;
+  const art = kept.get(key) ?? (ready ? undefined : draw(e, w, h));
+  if (!art) return false;
+  kept.delete(key);
+  kept.set(key, art);
+  let sum = 0;
+  for (const [old, x] of [...kept].reverse()) if ((sum += x.width * x.height) > MAX_KEPT && old !== key) kept.delete(old);
+  Object.assign(canvas, { width: w, height: h });
+  canvas.getContext("2d")!.drawImage(art, 0, 0);
+  return true;
+}
+
+/** Çizimler sırayla, kare başına bir tane: çok kapaklı sayfa takılmasın. */
+const queue: (() => void)[] = [];
+const next = () => {
+  queue.shift()?.();
+  if (queue.length) requestAnimationFrame(next);
+};
+const soon = (fn: () => void) => queue.push(fn) === 1 && requestAnimationFrame(next);
 
 /** Ekrana yaklaşınca çizilir; uzun akışta görünmeyenler için iş yapılmaz. */
 export function Ebru({ id }: { id: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (paint(ref.current!, id, true)) return;
     const near = new IntersectionObserver((list) => {
       if (!list.some((x) => x.isIntersecting)) return;
       near.disconnect();
-      paint(ref.current!, id);
+      soon(() => ref.current && paint(ref.current, id));
     }, { rootMargin: "50%" });
     near.observe(ref.current!);
     return () => near.disconnect();

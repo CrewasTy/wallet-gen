@@ -27,6 +27,10 @@ export interface Props {
   c: Client;
   s: S.State;
   go: Go;
+  /** Bulunulan sayfanın yerine geçer; kaydedilen forma geri tuşuyla dönülmesin diye. */
+  swap: Go;
+  /** Gelinen sayfaya döner; oturum bu sayfada başladıysa verilen üst sayfaya geçer. */
+  back: Go;
 }
 
 function App({ initial = null }: { initial?: Client | null }) {
@@ -73,6 +77,11 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     history.pushState({ n }, "");
     show(place);
   };
+  const swap: Go = (...place) => {
+    places.current.set(history.state?.n ?? 0, place);
+    show(place);
+  };
+  const back: Go = (...parent) => (places.current.has((history.state?.n ?? 0) - 1) ? history.back() : swap(...parent));
   const { theme } = c.state.look;
   useLayoutEffect(() => applyTheme(theme), [theme]);
 
@@ -104,7 +113,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     };
     void loop();
     const touch = () => void (idle() || (last = Date.now()));
-    const back = (e: PopStateEvent) => show(places.current.get(e.state?.n ?? 0) ?? ["feed"]);
+    const pop = (e: PopStateEvent) => show(places.current.get(e.state?.n ?? 0) ?? ["feed"]);
     const hash = () => {
       if (link.take()) go(link.target()!);
     };
@@ -113,7 +122,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     addEventListener("focus", idle);
     document.addEventListener("visibilitychange", idle);
     addEventListener("hashchange", hash);
-    addEventListener("popstate", back);
+    addEventListener("popstate", pop);
     return () => {
       stop = true;
       clearTimeout(timer);
@@ -121,12 +130,12 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       removeEventListener("focus", idle);
       document.removeEventListener("visibilitychange", idle);
       removeEventListener("hashchange", hash);
-      removeEventListener("popstate", back);
+      removeEventListener("popstate", pop);
     };
   }, [c]);
 
   const s = c.state;
-  const p: Props = { c, s, go };
+  const p: Props = { c, s, go, swap, back };
   const requests = S.live(s.contacts).filter(([, x]) => x.status === "incoming").length;
   const mail = S.friends(s).reduce((n, [f]) => n + S.unread(s, f), 0);
   const groups = S.live(s.groups).reduce((n, [g, x]) => n + todo(s, g, x), 0);
@@ -134,7 +143,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
   const room = tab === "groups" && s.look.wall ? S.get(s.groups, id?.split(".").pop() ?? "") : undefined;
   const look = room ? { ...s.look, wall: room.cover, photo: room.photo } : s.look;
   const item = (t: Tab, icon: Parameters<typeof Icon>[0]["name"], label: string, n = 0) => (
-    <button type="button" aria-current={tab === t || (t === "chats" && tab === "people") ? "page" : undefined} onClick={() => go(t)}>
+    <button type="button" class={t === "settings" ? "desk-only" : ""} aria-current={tab === t || (t === "chats" && tab === "people") ? "page" : undefined} onClick={() => go(t)}>
       <Icon name={icon} />
       <span>{label}</span>
       {n > 0 && <span class="badge" aria-label={`${n} yeni`}>{n}</span>}

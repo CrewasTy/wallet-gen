@@ -5,7 +5,7 @@ import type { Props } from "./app";
 import { prepareImage } from "./image";
 import { Friend } from "./people";
 import { DraftView, FileInput, OnceButton, Photo, Viewer, useDraft } from "./photo";
-import { Avatar, CopyButton, Days, ErrorLine, Icon, Modal, Page, Rich, ago, useTask } from "./ui";
+import { Avatar, Back, CopyButton, Days, ErrorLine, Icon, Modal, Page, Rich, ago, useTask } from "./ui";
 
 const summary = (d: S.Dm) => (d.mine ? "Sen: " : "") + (d.text || (d.once ? "Bir kez açılan fotoğraf" : "Fotoğraf"));
 
@@ -45,7 +45,7 @@ export function Chats({ s, go }: Props) {
 }
 
 export function Chat(p: Props & { peer: string }) {
-  const { c, s, go, peer } = p;
+  const { c, s, go, back, peer } = p;
   const [text, setText] = useState("");
   const [draft, setDraft] = useDraft();
   const [picked, setPicked] = useState<string>();
@@ -65,7 +65,7 @@ export function Chat(p: Props & { peer: string }) {
     return (
       <div class="empty">
         <h2>Bu kişi artık arkadaşın değil</h2>
-        <button type="button" onClick={() => go("chats")}>Mesajlara dön</button>
+        <button type="button" onClick={() => back("chats")}>Mesajlara dön</button>
       </div>
     );
   const seen = s.privacy.lastSeen ? S.get(s.seen, peer) : undefined;
@@ -76,7 +76,7 @@ export function Chat(p: Props & { peer: string }) {
   return (
     <div class="chat">
       <header>
-        <button type="button" class="round" aria-label="Geri" onClick={() => go("chats")}><Icon name="back" /></button>
+        <Back onClick={() => back("chats")} />
         <button type="button" class="who grow" onClick={() => setAbout(true)}>
           <h1>{f.name}</h1>
           <small>{seen ? `Son görülme ${ago(seen.u)}` : f.verified ? "Kimliği doğrulandı" : "Kimliği doğrulanmadı"}</small>

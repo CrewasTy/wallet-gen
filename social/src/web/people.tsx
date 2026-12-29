@@ -8,7 +8,7 @@ import { link } from "./link";
 import { Block } from "./feed";
 import { Avatar, Confirm, CopyButton, ErrorLine, Modal, Page, Qr, useTask } from "./ui";
 
-export function People({ c, s, go }: Props) {
+export function People({ c, s, go, back }: Props) {
   const [code, setCode] = useState(() => link.use("ekle"));
   const [done, setDone] = useState("");
   const [open, setOpen] = useState<string>();
@@ -22,7 +22,7 @@ export function People({ c, s, go }: Props) {
   const byName = (a: [string, S.Contact], b: [string, S.Contact]) => a[1].name.localeCompare(b[1].name, "tr");
   return (
     <>
-      <Page title="Kişiler" onBack={() => go("chats")} />
+      <Page title="Kişiler" onBack={() => back("chats")} />
       {by("incoming").length > 0 && (
         <section class="list">
           <h2>Seni eklemek isteyenler</h2>
@@ -143,7 +143,7 @@ function Guest({ c, s, id, onClose }: { c: Client; s: S.State; id: string; onClo
   );
 }
 
-export function Friend({ c, s, go, id, onClose }: Props & { id: string; onClose: () => void }) {
+export function Friend({ c, s, go, id, onClose }: Pick<Props, "c" | "s" | "go"> & { id: string; onClose: () => void }) {
   const x = S.get(s.contacts, id)!;
   const [ask, setAsk] = useState<"remove" | "block">();
   const number = useMemo(() => safetyNumber(S.myCard(s, c.keys), x), [x.sign, x.box]);

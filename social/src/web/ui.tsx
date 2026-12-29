@@ -45,12 +45,15 @@ export function Avatar({ id, name, size = 40 }: { id: string; name: string; size
 }
 
 /** Üst üste binen yüzler; kalabalığı sayıyla tamamlar. */
-export const Faces = ({ people, total }: { people: { sign: string; name: string }[]; total: number }) => (
-  <span class="faces" aria-hidden="true">
-    {people.slice(0, 4).map((m) => <Avatar key={m.sign} id={m.sign} name={m.name} size={28} />)}
-    {total > Math.min(4, people.length) && <span class="avatar rest">+{total - Math.min(4, people.length)}</span>}
-  </span>
-);
+export function Faces({ people, total, max = 3 }: { people: { sign: string; name: string }[]; total: number; max?: number }) {
+  const shown = people.slice(0, max);
+  return (
+    <span class="faces" role="img" aria-label={`${total} üye`}>
+      {shown.map((m) => <Avatar key={m.sign} id={m.sign} name={m.name} size={28} />)}
+      {total > shown.length && <span class="avatar rest" aria-hidden="true">+{total - shown.length}</span>}
+    </span>
+  );
+}
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ComponentChildren }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -65,7 +68,8 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
   );
 }
 
-export function Confirm(p: { title: string; body: string; action: string; onConfirm: () => unknown; onClose: () => void }) {
+/** `good`: geri alınamaz bir silme değil, onay verilen bir adım. */
+export function Confirm(p: { title: string; body: string; action: string; good?: boolean; onConfirm: () => unknown; onClose: () => void }) {
   const t = useTask();
   return (
     <Modal title={p.title} onClose={p.onClose}>
@@ -73,7 +77,7 @@ export function Confirm(p: { title: string; body: string; action: string; onConf
       <ErrorLine text={t.error} />
       <div class="row end">
         <button type="button" class="quiet" onClick={p.onClose}>Vazgeç</button>
-        <button type="button" class="danger" disabled={t.busy} onClick={async () => (await t.run(p.onConfirm)) && p.onClose()}>{p.action}</button>
+        <button type="button" class={p.good ? "primary" : "danger"} disabled={t.busy} onClick={async () => (await t.run(p.onConfirm)) && p.onClose()}>{p.action}</button>
       </div>
     </Modal>
   );
@@ -197,7 +201,7 @@ const ICONS = {
   group: "M9 11a3.25 3.25 0 1 0 0-6.5A3.25 3.25 0 0 0 9 11zM2.75 19.5c.3-3.4 2.8-5.5 6.25-5.5s5.95 2.1 6.25 5.5M16 5a3 3 0 0 1 0 5.8M17.8 14.3c2 .7 3.2 2.5 3.45 5.2",
   chat: "M4 5h16v11.5h-8.5L7 20v-3.5H4z",
   wallet: "M4 7.5V18a1.5 1.5 0 0 0 1.5 1.5h13A1.5 1.5 0 0 0 20 18V9H5.5A1.5 1.5 0 0 1 4 7.5zm0 0A1.5 1.5 0 0 1 5.5 6H17v3M16 14.2h.5",
-  gear: "M4 7h9M17.5 7H20M4 17h2.5M11 17h9M15.25 9.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5zM8.75 19.25a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5z",
+  gear: "M10.2 5.49L10.48 3.13L13.52 3.13L13.8 5.49L15.33 6.13L17.2 4.65L19.35 6.8L17.87 8.67L18.51 10.2L20.87 10.48L20.87 13.52L18.51 13.8L17.87 15.33L19.35 17.2L17.2 19.35L15.33 17.87L13.8 18.51L13.52 20.87L10.48 20.87L10.2 18.51L8.67 17.87L6.8 19.35L4.65 17.2L6.13 15.33L5.49 13.8L3.13 13.52L3.13 10.48L5.49 10.2L6.13 8.67L4.65 6.8L6.8 4.65L8.67 6.13zM12 14.75a2.75 2.75 0 1 0 0-5.5 2.75 2.75 0 0 0 0 5.5z",
   heart: "M12 19.5S4 15 4 9.3A4.3 4.3 0 0 1 12 7a4.3 4.3 0 0 1 8 2.3c0 5.7-8 10.2-8 10.2z",
   more: "M6 12h.01M12 12h.01M18 12h.01",
   image: "M4 5h16v14H4zM4 16l4.5-4.5 4 4 3-3L20 17M15.5 9h.01",
@@ -225,14 +229,16 @@ export const Back = ({ onClick, phone = false }: { onClick: () => void; phone?: 
 );
 /** Telefonda alt çubuğa sığmayan Ayarlar, ana sayfaların sağ üstünde durur. */
 export const OpenSettings = createContext<(() => void) | undefined>(undefined);
-export function Page({ title, children, onBack }: { title: string; children?: ComponentChildren; onBack?: () => void }) {
+/** `leave`: menüden açılan ama telefonda menüde olmayan sayfanın çıkışı; geniş ekranda görünmez. */
+export function Page({ title, children, onBack, leave }: { title: string; children?: ComponentChildren; onBack?: () => void; leave?: () => void }) {
   const settings = useContext(OpenSettings);
+  const out = onBack ?? leave;
   return (
     <header class="page">
-      {onBack && <Back onClick={onBack} />}
+      {out && <Back onClick={out} phone={!onBack} />}
       <h1>{title}</h1>
       {children}
-      {!onBack && settings && <button type="button" class="round gear phone-only" aria-label="Ayarlar" onClick={settings}><Icon name="gear" /></button>}
+      {!out && settings && <button type="button" class="round gear phone-only" aria-label="Ayarlar" onClick={settings}><Icon name="gear" /></button>}
     </header>
   );
 }

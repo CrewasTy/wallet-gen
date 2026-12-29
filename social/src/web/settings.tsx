@@ -21,12 +21,12 @@ const PAGES = [
 ] as const;
 
 export function Settings(p: Props & { id?: string; lock: () => void }) {
-  const { go, id, lock } = p;
+  const { go, back, id, lock } = p;
   const Open = PAGES.find(([key]) => key === id)?.[4];
-  if (Open) return <Open {...p} onBack={() => go("settings")} />;
+  if (Open) return <Open {...p} onBack={() => back("settings")} />;
   return (
     <>
-      <Page title="Ayarlar" />
+      <Page title="Ayarlar" leave={() => back("feed")} />
       <section class="list">
         {PAGES.map(([key, icon, title, hint]) => (
           <button type="button" class="person" key={key} onClick={() => go("settings", key)}>

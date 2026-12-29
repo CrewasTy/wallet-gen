@@ -9,7 +9,7 @@ import type { Props } from "./app";
 import { Block, nameOf } from "./feed";
 import { prepareImage } from "./image";
 import { DraftView, FileInput, Photo, Poster, useDraft } from "./photo";
-import { Avatar, Confirm, CopyButton, ErrorLine, Icon, Modal, Page, Rich, Segments, ago, useTask } from "./ui";
+import { Avatar, Back, Confirm, CopyButton, ErrorLine, Icon, Modal, Page, Rich, Segments, ago, useTask } from "./ui";
 
 /** İşlerdeki fotoğraflar sunucuda bu kadar gün durur. */
 const PHOTO_DAYS = 365;
@@ -119,7 +119,7 @@ function Shelf(p: Props & { page: "of" | "in"; id: string }) {
   const list = J.shelf(s).filter(([, j]) => (page === "of" ? j.from === id : j.groups.includes(id)));
   return (
     <>
-      <Page title={page === "of" ? `${nameOf(c, s, id)}: vitrin` : `${S.get(s.groups, id)?.name ?? "Grup"}: işler`} onBack={() => history.back()} />
+      <Page title={page === "of" ? `${nameOf(c, s, id)}: vitrin` : `${S.get(s.groups, id)?.name ?? "Grup"}: işler`} onBack={() => p.back("jobs")} />
       {list.length ? <Tiles {...p} list={list} /> : <p class="empty">Vitrin şu an boş.</p>}
     </>
   );
@@ -128,13 +128,13 @@ function Shelf(p: Props & { page: "of" | "in"; id: string }) {
 /* ---------- İşin sayfası ---------- */
 
 function JobPage(p: Props & { id: string }) {
-  const { c, s, go, id } = p;
+  const { c, s, go, swap, back, id } = p;
   const j = S.get(s.jobs, id);
   const [open, setOpen] = useState<"ask" | "drop" | "more" | "block">();
   if (!j || (!j.sent && !J.canSee(s, j)))
     return (
       <>
-        <Page title="İş" onBack={() => go("jobs")} />
+        <Page title="Vitrin" onBack={() => back("jobs")} />
         <div class="empty"><h2>Bu iş artık vitrinde değil</h2></div>
       </>
     );
@@ -145,7 +145,7 @@ function JobPage(p: Props & { id: string }) {
   const myGroups = j.groups.filter((g) => S.get(s.groups, g)?.status === "owner");
   return (
     <>
-      <Page title="İş" onBack={() => history.back()}>
+      <Page title={own ? "Senin vitrinin" : "Vitrin"} onBack={() => back("jobs")}>
         {!own && <button type="button" class="round push" aria-label="Seçenekler" onClick={() => setOpen("more")}><Icon name="more" /></button>}
       </Page>
       <article class="card">
@@ -184,13 +184,13 @@ function JobPage(p: Props & { id: string }) {
           onConfirm={async () => {
             await c.mutate((st) => J.dropJob(st, id));
             await c.deleteImage(j.img);
-            go("jobs");
+            swap("jobs");
           }} />
       )}
       {open === "more" && (
         <Modal title={j.title} onClose={close}>
           <div class="stack">
-            {myGroups.map((g) => <button type="button" key={g} onClick={() => void c.mutate((st, k) => J.dropFromGroup(st, k, id, g)).then(() => go("jobs"), () => {})}>{S.get(s.groups, g)!.name} grubundan kaldır</button>)}
+            {myGroups.map((g) => <button type="button" key={g} onClick={() => void c.mutate((st, k) => J.dropFromGroup(st, k, id, g)).then(() => swap("jobs"), () => {})}>{S.get(s.groups, g)!.name} grubundan kaldır</button>)}
             <button type="button" class="danger" onClick={() => setOpen("block")}>{name} kişisini engelle</button>
             <button type="button" class="quiet" onClick={close}>Vazgeç</button>
           </div>
@@ -219,14 +219,14 @@ function Refs({ c, s, refs }: { c: Client; s: S.State; refs: J.Ref[] }) {
   );
 }
 
-function Ask({ c, go, id, name, onClose }: Props & { id: string; name: string; onClose: () => void }) {
+function Ask({ c, swap, id, name, onClose }: Props & { id: string; name: string; onClose: () => void }) {
   const [text, setText] = useState("");
   const t = useTask();
   return (
     <Modal title="Bu işi iste" onClose={onClose}>
       <form onSubmit={(e) => {
         e.preventDefault();
-        void t.run(async () => go("jobs", `deal.${await c.mutate((st) => J.askFor(st, id, text))}`));
+        void t.run(async () => swap("jobs", `deal.${await c.mutate((st) => J.askFor(st, id, text))}`));
       }}>
         <label>
           Ne istiyorsun
@@ -247,7 +247,7 @@ function Ask({ c, go, id, name, onClose }: Props & { id: string; name: string; o
 
 const DAYS: [number, string][] = [[0, "Konuşulur"], [1, "1 gün"], [2, "2 gün"], [3, "3 gün"], [7, "1 hafta"], [14, "2 hafta"], [30, "1 ay"], [60, "2 ay"]];
 
-function JobForm({ c, s, go, id }: Props & { id?: string }) {
+function JobForm({ c, s, swap, back: leave, id }: Props & { id?: string }) {
   const old = id ? S.get(s.jobs, id) : undefined;
   const [title, setTitle] = useState(old?.title ?? "");
   const [text, setText] = useState(old?.text ?? "");
@@ -261,7 +261,7 @@ function JobForm({ c, s, go, id }: Props & { id?: string }) {
   const t = useTask();
   // Yalnızca sahibinin paylaştığı grupta üyenin işi kimseye ulaşmaz.
   const open = S.live(s.groups).filter(([, g]) => g.status === "owner" || (g.status === "member" && !g.solo));
-  const back = () => history.back();
+  const back = () => leave("jobs", id);
   return (
     <>
       <Page title={old ? "İşi düzenle" : "Vitrine iş koy"} onBack={back} />
@@ -271,7 +271,8 @@ function JobForm({ c, s, go, id }: Props & { id?: string }) {
           const photo = draft ? await c.uploadImage(draft.bytes, draft.w, draft.h, 0) : img;
           const saved = await c.mutate((st, k) => J.saveJob(st, k, { title, text, price, days, friends, groups: groups.filter((g) => open.some(([o]) => o === g)), img: photo }, id));
           if (old?.img && old.img.id !== photo?.id) await c.deleteImage(old.img);
-          go("jobs", saved);
+          if (old) back();
+          else swap("jobs", saved);
         });
       }}>
         <section class="panel">
@@ -341,7 +342,7 @@ interface Prompt {
 }
 
 function OrderPage(p: Props & { id: string }) {
-  const { c, s, go, id } = p;
+  const { c, s, go, swap, back, id } = p;
   const o = S.get(s.orders, id);
   const [text, setText] = useState("");
   const [ask, setAsk] = useState<Prompt>();
@@ -359,7 +360,7 @@ function OrderPage(p: Props & { id: string }) {
   if (!o)
     return (
       <>
-        <Page title="İş" onBack={() => go("jobs")} />
+        <Page title="İş" onBack={() => back("jobs")} />
         <div class="empty"><h2>Bu iş artık listende değil</h2></div>
       </>
     );
@@ -373,7 +374,7 @@ function OrderPage(p: Props & { id: string }) {
     ? [
         d.paid && main(`${d.paid[1].text}: aldım`, () => void step("got", { re: d.paid![0] })),
         d.stage === "asked" && main("Teklif hazırla", () => setOpen("offer")),
-        d.stage === "working" && main("İşi teslim et", () => setAsk({ t: "give", title: "İşi teslim et", label: "Not ya da bağlantı", optional: true, photo: true, rows: 3, action: "Teslim et" })),
+        d.stage === "working" && main("İşi teslim et", () => setAsk({ t: "give", title: "İşi teslim et", label: "Not ya da bağlantı", optional: true, photo: true, rows: 3, action: "Teslim et" }), !d.paid),
         (d.stage === "offered" || d.stage === "working") && main("Teklifi değiştir", () => setOpen("offer"), false),
         d.ref && main(d.ref[1].shown ? "Referansı vitrinden kaldır" : "Referansı vitrinimde göster", () => void t.run(() => c.mutate((st) => J.showRef(st, d.ref![0], !d.ref![1].shown))), !d.ref[1].shown),
       ]
@@ -393,7 +394,7 @@ function OrderPage(p: Props & { id: string }) {
   return (
     <div class="chat deal">
       <header>
-        <button type="button" class="round" aria-label="Geri" onClick={() => go("jobs")}><Icon name="back" /></button>
+        <Back onClick={() => back("jobs")} />
         <div class="who grow"><h1>{o.title}</h1><small>{name} · {stageText(o, d)}</small></div>
         <button type="button" class="round" aria-label="İş seçenekleri" onClick={() => setOpen("more")}><Icon name="more" /></button>
       </header>
@@ -445,7 +446,7 @@ function OrderPage(p: Props & { id: string }) {
       {open === "offer" && <OfferDialog c={c} s={s} id={id} o={o} last={d.offer?.[1].terms} name={name} onClose={close} />}
       {open === "accept" && (
         <Confirm
-          title="Teklif kabul edilsin mi?" action="Kabul et" onClose={close}
+          good title="Teklif kabul edilsin mi?" action="Kabul et" onClose={close}
           body={`${terms!.price}, ${PLAN[terms!.plan].toLocaleLowerCase("tr")} ödenir. Perde parayı tutmaz ve geri alamaz.${terms!.plan !== "after" && !S.get(s.contacts, o.peer)?.verified ? ` ${name} kişisinin kimliğini doğrulamadın; tanımıyorsan işin başında para gönderme.` : ""}`}
           onConfirm={() => c.mutate((st, k) => J.addStep(st, k, id, "yes", { re: d.offer![0] }))}
         />
@@ -467,7 +468,7 @@ function OrderPage(p: Props & { id: string }) {
             const photos = d.steps.map(([, x]) => x.img);
             await c.mutate((st, k) => J.dropOrder(st, k, id));
             for (const img of photos) await c.deleteImage(img);
-            go("jobs");
+            swap("jobs");
           }} />
       )}
       {open === "block" && <Block c={c} id={o.peer} name={name} onClose={close} />}

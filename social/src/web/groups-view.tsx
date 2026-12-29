@@ -37,7 +37,7 @@ const isInside = (g: G.Group) => g.status === "owner" || g.status === "member";
 export function GroupsTab(p: Props & { id?: string }) {
   const [, page, id] = /^(?:(edit|manage)\.)?(.+)$/.exec(p.id ?? "") ?? [];
   if (!id) return <Groups {...p} />;
-  if (id === "new") return <GroupForm {...p} />;
+  if (id === "new") return <GroupForm {...p} id={undefined} />;
   const mine = S.get(p.s.groups, id)?.status === "owner";
   if (page === "edit" && mine) return <GroupForm {...p} id={id} />;
   if (page === "manage" && mine) return <Manage {...p} id={id} />;
@@ -69,10 +69,8 @@ function Groups({ c, s, go }: Props) {
                 <strong>{g.name}</strong>
               </Poster>
               <span class="poster-foot">
-                {isInside(g) && <Faces people={g.members} total={g.total} />}
-                <small class="grow">{isInside(g) ? ruleText(g.rule) : g.status === "closed" ? REASON[g.reason ?? ""] ?? "Kapandı" : STATE[g.status]}</small>
-                {fresh > 0 && <small class="fresh">{fresh} yeni</small>}
-                {tasks > 0 && <span class="badge" aria-label={`${tasks} bekleyen iş`}>{tasks}</span>}
+                <span class="grow">{isInside(g) ? <Faces people={g.members} total={g.total} max={2} /> : <small>{g.status === "closed" ? (REASON[g.reason ?? ""] ?? "Kapandı.") : STATE[g.status]}</small>}</span>
+                {tasks > 0 ? <span class="badge" aria-label={`${tasks} bekleyen iş`}>{tasks}</span> : fresh > 0 && <small class="fresh">{fresh} yeni</small>}
               </span>
             </button>
           );
@@ -106,7 +104,7 @@ const RULES: ["free" | "invite" | "cost", string, string][] = [
   ["cost", "Ücretli", "Girenler bir kez ücret öder. Perde pay almaz."],
 ];
 
-function GroupForm({ c, s, go, id }: Props & { id?: string }) {
+function GroupForm({ c, s, swap, back: leave, id }: Props & { id?: string }) {
   const old = id ? S.get(s.groups, id) : undefined;
   const rule = old?.rule;
   const price = rule?.kind === "paid" ? rule.price : undefined;
@@ -130,7 +128,7 @@ function GroupForm({ c, s, go, id }: Props & { id?: string }) {
       setAsset((a) => a || (open.find((x) => x.symbol === "USDT") ?? open[0])?.id || "");
     }, () => {});
   }, []);
-  const back = () => go("groups", id && `manage.${id}`);
+  const back = () => leave("groups", id && `manage.${id}`);
   const makeRule = (): G.Rule => {
     if (entry !== "cost") return { kind: entry };
     if (way === "fee") return { kind: "fee", price: fee.trim(), how: how.trim() };
@@ -145,7 +143,7 @@ function GroupForm({ c, s, go, id }: Props & { id?: string }) {
     const photo = cover !== "photo" ? undefined : draft ? await c.uploadImage(draft.bytes, draft.w, draft.h, 0) : old?.photo;
     const saved = await c.mutate((st, k) => (id ? (G.editGroup(st, k, id, { ...o, photo }), id) : G.createGroup(st, k, { ...o, photo })));
     if (old?.photo && old.photo.id !== photo?.id) await c.deleteImage(old.photo);
-    go("groups", saved);
+    swap("groups", saved);
   });
   const testNet = assetById(asset)?.net.test;
   return (
@@ -227,7 +225,7 @@ function GroupForm({ c, s, go, id }: Props & { id?: string }) {
 /* ---------- Grubun sayfası ---------- */
 
 function GroupPage(p: Props & { id: string }) {
-  const { c, s, go, id } = p;
+  const { c, s, go, back, id } = p;
   const g = S.get(s.groups, id);
   const [open, setOpen] = useState<"options" | "leave" | "invite">();
   const fresh = S.freshIn(s, c.keys, id);
@@ -237,16 +235,16 @@ function GroupPage(p: Props & { id: string }) {
   if (!g)
     return (
       <>
-        <Page title="Grup" onBack={() => go("groups")} />
+        <Page title="Grup" onBack={() => back("groups")} />
         <div class="empty"><h2>Bu grup artık listende değil</h2></div>
       </>
     );
   const mine = g.status === "owner";
   const close = () => setOpen(undefined);
-  const leave = open === "leave" && <Leave c={c} id={id} g={g} go={go} onClose={close} />;
+  const leave = open === "leave" && <Leave c={c} id={id} g={g} swap={p.swap} onClose={close} />;
   const hero = (children: preact.ComponentChildren) => (
     <section class="card hero">
-      <Back onClick={() => go("groups")} />
+      <Back onClick={() => back("groups")} />
       {isInside(g) && <button type="button" class="round options" aria-label="Grup seçenekleri" onClick={() => setOpen("options")}><Icon name="more" /></button>}
       <Poster c={c} cover={g.cover} photo={g.photo} big><h1>{g.name}</h1></Poster>
       <div class="hero-body">
@@ -255,19 +253,22 @@ function GroupPage(p: Props & { id: string }) {
       </div>
     </section>
   );
-  if (!isInside(g)) return <>{hero(<Door c={c} id={id} g={g} onLeave={() => setOpen("leave")} />)}{leave}</>;
+  if (!isInside(g)) return <>{hero(<Door c={c} id={id} g={g} owner={nameOf(c, s, g.owner, id)} onLeave={() => setOpen("leave")} />)}{leave}</>;
   const posts = S.live(s.posts).filter(([, x]) => x.group === id).sort(([a, x], [b, y]) => Number(b === g.pin) - Number(a === g.pin) || y.ts - x.ts);
   const jobs = shelf(s).filter(([, j]) => j.groups.includes(id)).length;
   const others = g.members.filter((m) => m.sign !== c.keys.id);
   return (
     <>
       {hero(
-        <div class="row">
-          <Faces people={g.members} total={g.total} />
-          <small class="grow">{g.total} üye<br />{ruleText(g.rule)}</small>
-          {(mine || g.rule.kind !== "invite") && <button type="button" onClick={() => setOpen("invite")}>Davet et</button>}
-          {mine && <button type="button" onClick={() => go("groups", `manage.${id}`)}>Yönet</button>}
-        </div>,
+        <>
+          <p class="crowd"><Faces people={g.members} total={g.total} /><small>{g.total} üye · {ruleText(g.rule)}</small></p>
+          {(mine || g.rule.kind !== "invite") && (
+            <div class="row">
+              <button type="button" onClick={() => setOpen("invite")}>Davet et</button>
+              {mine && <button type="button" onClick={() => go("groups", `manage.${id}`)}>Yönet</button>}
+            </div>
+          )}
+        </>,
       )}
       {mine && <Requests c={c} s={s} id={id} />}
       {mine && <Reports c={c} s={s} id={id} />}
@@ -317,12 +318,12 @@ function GroupPage(p: Props & { id: string }) {
 }
 
 /** Henüz girilmemiş grubun kapısı: davet, bekleme, ödeme. */
-function Door({ c, id, g, onLeave }: { c: Client; id: string; g: G.Group; onLeave: () => void }) {
+function Door({ c, id, g, owner, onLeave }: { c: Client; id: string; g: G.Group; owner: string; onLeave: () => void }) {
   const [pay, setPay] = useState(false);
   const [note, setNote] = useState("");
   const t = useTask();
   const { rule } = g;
-  const title = g.status === "closed" ? (REASON[g.reason ?? ""] ?? "Grup kapandı.") : g.status === "offer" ? ruleText(rule) : STATE[g.status];
+  const title = g.status === "closed" ? (REASON[g.reason ?? ""] ?? "Grup kapandı.") : g.status === "offer" ? ruleText(rule) : g.status === "invited" ? `${owner} seni davet etti` : STATE[g.status];
   return (
     <>
       <h2>{title}</h2>
@@ -344,7 +345,7 @@ function Door({ c, id, g, onLeave }: { c: Client; id: string; g: G.Group; onLeav
       <div class="row">
         {g.status === "invited" && <button type="button" class="primary" disabled={t.busy} onClick={() => t.run(() => c.mutate((st, k) => G.answerInvite(st, k, id)))}>Daveti kabul et</button>}
         {g.status === "offer" && rule.kind === "paid" && <button type="button" class="primary" onClick={() => setPay(true)}>Öde ve katıl</button>}
-        <button type="button" class="quiet" onClick={onLeave}>{g.status === "closed" ? "Listeden kaldır" : "Vazgeç"}</button>
+        <button type="button" class="quiet" onClick={onLeave}>{g.status === "closed" ? "Listeden kaldır" : g.status === "invited" ? "Reddet" : "Vazgeç"}</button>
       </div>
       {pay && rule.kind === "paid" && (
         <Pay
@@ -360,7 +361,7 @@ function Door({ c, id, g, onLeave }: { c: Client; id: string; g: G.Group; onLeav
   );
 }
 
-function Leave({ c, id, g, go, onClose }: Pick<Props, "c" | "go"> & { id: string; g: G.Group; onClose: () => void }) {
+function Leave({ c, id, g, swap, onClose }: Pick<Props, "c" | "swap"> & { id: string; g: G.Group; onClose: () => void }) {
   const mine = g.status === "owner";
   const cost = g.rule.kind === "paid" || g.rule.kind === "fee";
   return (
@@ -372,8 +373,8 @@ function Leave({ c, id, g, go, onClose }: Pick<Props, "c" | "go"> & { id: string
       onClose={onClose}
       onConfirm={async () => {
         await c.mutate((st, k) => G.leaveGroup(st, k, id));
-        await c.deleteImage(g.photo);
-        go("groups");
+        if (mine) await c.deleteImage(g.photo);
+        swap("groups");
       }}
     />
   );
@@ -486,7 +487,7 @@ function Reports({ c, s, id }: { c: Client; s: S.State; id: string }) {
 /* ---------- Yönetim ---------- */
 
 function Manage(p: Props & { id: string }) {
-  const { c, s, go, id } = p;
+  const { c, s, go, back, id } = p;
   const g = S.get(s.groups, id)!;
   const [out, setOut] = useState<G.Member>();
   const [ask, setAsk] = useState<"leave" | "invite">();
@@ -494,7 +495,7 @@ function Manage(p: Props & { id: string }) {
   const others = g.members.filter((m) => m.sign !== c.keys.id);
   return (
     <>
-      <Page title="Grubu yönet" onBack={() => go("groups", id)} />
+      <Page title="Grubu yönet" onBack={() => back("groups", id)} />
       <Requests c={c} s={s} id={id} />
       <Reports c={c} s={s} id={id} />
       <section class="list">
@@ -531,7 +532,7 @@ function Manage(p: Props & { id: string }) {
       </section>
       <button type="button" class="danger wide" onClick={() => setAsk("leave")}>Grubu kapat</button>
       {ask === "invite" && <Invite {...p} g={g} onClose={() => setAsk(undefined)} />}
-      {ask === "leave" && <Leave c={c} id={id} g={g} go={go} onClose={() => setAsk(undefined)} />}
+      {ask === "leave" && <Leave c={c} id={id} g={g} swap={p.swap} onClose={() => setAsk(undefined)} />}
       {out && (
         <Confirm title={`${out.name} çıkarılsın mı?`} action="Gruptan çıkar" onClose={() => setOut(undefined)}
           body={`Gruptaki yeni paylaşımları göremez.${g.rule.kind === "paid" || g.rule.kind === "fee" ? " Ödediği ücret kendiliğinden geri gitmez." : g.rule.kind === "free" ? " Bağlantıyla yeniden girebilir; girmesini istemiyorsan bir paylaşımından engelle." : ""}`}
