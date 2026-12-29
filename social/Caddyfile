@@ -1,0 +1,12 @@
+# HTTPS sertifikasını kendiliğinden alır ve yeniler. Erişim kaydı tutulmaz.
+{
+	# Hata kaydı ziyaretçinin IP adresini içerir; o da kapalı.
+	log {
+		exclude http.log.error
+	}
+}
+
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy perde:3000
+}

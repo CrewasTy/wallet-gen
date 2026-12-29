@@ -6,7 +6,9 @@ import * as S from "../state";
 import { hasWallet, openWallet, relockWallet } from "../wallet";
 import type { Props } from "./app";
 import { PasswordField, deviceKey, saveDevice, walletWarning, wipeDevice } from "./gate";
+import { InstallPage, isInstalled } from "./install";
 import { LookPage } from "./look";
+import { Notice, useConfig } from "./notice";
 import { ReportPage } from "./report";
 import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, PhoneSteps, useTask } from "./ui";
 
@@ -18,7 +20,13 @@ const PAGES = [
   ["security", "key", "Giriş ve kilit", "Telefon, cüzdan, parola, panik parolası", SecurityPage],
   ["report", "check", "Gizlilik raporu", "Sunucunun hakkında bildiği her şey", ReportPage],
   ["account", "people", "Hesap", "Adın, verilerin, hesabı silme", AccountPage],
+  ["install", "phone", "Telefonuna kur", "Ana ekrandan uygulama gibi aç", InstallPage],
+  ["notice", "info", "Kurallar ve gizlilik", "Ne yasak, ne tutulur, sunucuyu kim işletiyor", NoticePage],
 ] as const;
+
+function NoticePage({ onBack }: Sub) {
+  return <><Page title="Kurallar ve gizlilik" onBack={onBack} /><Notice /></>;
+}
 
 export function Settings(p: Props & { id?: string; lock: () => void }) {
   const { go, back, id, lock } = p;
@@ -28,7 +36,7 @@ export function Settings(p: Props & { id?: string; lock: () => void }) {
     <>
       <Page title="Ayarlar" leave={() => back("feed")} />
       <section class="list">
-        {PAGES.map(([key, icon, title, hint]) => (
+        {PAGES.filter(([key]) => key !== "install" || !isInstalled()).map(([key, icon, title, hint]) => (
           <button type="button" class="person" key={key} onClick={() => go("settings", key)}>
             <Icon name={icon} />
             <span class="grow"><strong>{title}</strong><small>{hint}</small></span>
@@ -94,14 +102,15 @@ const waysBack = (s: S.State) => [s.me.phone && "telefonun ve parolan", s.locker
 function SecurityPage({ c, s, go, lock, onBack }: Sub) {
   const [ask, setAsk] = useState<"device" | "phone" | "password" | "panic" | "wallet" | "nophone" | "nowallet">();
   const close = () => setAsk(undefined);
+  const sms = useConfig()?.sms !== false;
   return (
     <>
       <Page title="Giriş ve kilit" onBack={onBack} />
       <section class="panel">
         <h2>Giriş yöntemleri</h2>
         <div class="person">
-          <span class="grow"><strong>Telefon</strong><small>{s.me.phone || "Bağlı değil"}</small></span>
-          <button type="button" onClick={() => setAsk("phone")}>{s.me.phone ? "Değiştir" : "Telefon bağla"}</button>
+          <span class="grow"><strong>Telefon</strong><small>{s.me.phone || (sms ? "Bağlı değil" : "Bu sunucuda SMS kapalı, numara bağlanamaz")}</small></span>
+          {sms && <button type="button" onClick={() => setAsk("phone")}>{s.me.phone ? "Değiştir" : "Telefon bağla"}</button>}
           {s.me.phone && s.locker.seed && <button type="button" class="quiet" onClick={() => setAsk("nophone")}>Kaldır</button>}
         </div>
         <div class="person">
@@ -109,7 +118,7 @@ function SecurityPage({ c, s, go, lock, onBack }: Sub) {
           {!s.locker.seed && <button type="button" onClick={() => (hasWallet() ? setAsk("wallet") : go("wallet"))}>Cüzdan bağla</button>}
           {s.locker.seed && s.me.phone && <button type="button" class="quiet" onClick={() => setAsk("nowallet")}>Kaldır</button>}
         </div>
-        {!(s.me.phone && s.locker.seed) && <p class="meta">İkisini de bağlarsan birini kaybettiğinde diğeriyle girebilirsin.</p>}
+        {sms && !(s.me.phone && s.locker.seed) && <p class="meta">İkisini de bağlarsan birini kaybettiğinde diğeriyle girebilirsin.</p>}
       </section>
       <section class="panel">
         <h2>Kilit</h2>
@@ -313,7 +322,7 @@ function AccountPage({ c, s, lock, onBack }: Sub) {
       </form>
       <section class="panel">
         <h2>Verilerini indir</h2>
-        <p>Paylaşımların, gönderdiğin mesajlar, arkadaş ve grup listen tek dosyada. Başkalarının yazdıkları ve fotoğraflar dosyaya girmez.</p>
+        <p>Paylaşımların, gönderdiğin mesajlar, işlerin, arkadaş ve grup listen tek dosyada. Başkalarının yazdıkları ve fotoğraflar dosyaya girmez.</p>
         <p class="meta">Dosya şifresizdir. Ortak kullanılan bir cihaza indirme.</p>
         <div class="row"><button type="button" onClick={download}>Dosyayı indir</button></div>
       </section>

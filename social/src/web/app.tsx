@@ -17,6 +17,8 @@ import { Icon, OpenSettings } from "./ui";
 import { WalletView } from "./wallet-view";
 
 const POLL = 4000;
+/** Sekme arkadayken; başlıktaki sayı güncel kalsın yeter. */
+const POLL_HIDDEN = 60_000;
 const PAYMENT_POLL = 15_000;
 const net = new WalletNet();
 
@@ -90,6 +92,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     c.onStatus = setOnline;
     let last = Date.now();
     let paid = 0;
+    let synced = 0;
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
     /** Süre dolduysa kilitler; dönüşte ilk dokunuş süreyi yenileyemesin diye her olayda bakılır. */
@@ -100,7 +103,8 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     };
     const loop = async () => {
       if (idle()) return;
-      if (!document.hidden) {
+      if (!document.hidden || Date.now() - synced > POLL_HIDDEN) {
+        synced = Date.now();
         await c.sync().catch(() => {});
         if (document.hasFocus()) await c.active().catch(() => {});
         if (Date.now() - paid > PAYMENT_POLL) {
@@ -139,6 +143,17 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
   const requests = S.live(s.contacts).filter(([, x]) => x.status === "incoming").length;
   const mail = S.friends(s).reduce((n, [f]) => n + S.unread(s, f), 0);
   const groups = S.live(s.groups).reduce((n, [g, x]) => n + todo(s, g, x), 0);
+  const orders = waitingOrders(s);
+  // Sekmede ve ana ekran simgesinde yalnızca sayı görünür, ne olduğu değil.
+  const news = mail + requests + groups + orders;
+  useEffect(() => {
+    document.title = news ? `(${news}) Perde` : "Perde";
+    void (news ? navigator.setAppBadge?.(news) : navigator.clearAppBadge?.())?.catch(() => {});
+  }, [news]);
+  useEffect(() => () => {
+    document.title = "Perde";
+    void navigator.clearAppBadge?.().catch(() => {});
+  }, []);
   // Arka plan kullanan üye, gruba girince grubun kapağını görür; düz zemin seçen düz kalır.
   const room = tab === "groups" && s.look.wall ? S.get(s.groups, id?.split(".").pop() ?? "") : undefined;
   const look = room ? { ...s.look, wall: room.cover, photo: room.photo } : s.look;
@@ -157,7 +172,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
         <p class="wordmark">Perde</p>
         {item("feed", "home", "Akış")}
         {item("groups", "group", "Gruplar", groups)}
-        {item("jobs", "work", "İşler", waitingOrders(s))}
+        {item("jobs", "work", "İşler", orders)}
         {item("chats", "chat", "Mesajlar", mail + requests)}
         {item("wallet", "wallet", "Cüzdan")}
         {item("settings", "gear", "Ayarlar")}

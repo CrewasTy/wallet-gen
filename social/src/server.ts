@@ -1,6 +1,7 @@
 // Kör posta kutusu ve telefon rehberi. İçerik, isim, arkadaş listesi ya da gönderen bilgisi buraya hiç ulaşmaz.
 // Telefon numarasının kendisi değil, sunucu anahtarıyla alınmış özeti saklanır.
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
+import { readdir } from "node:fs/promises";
 import { Database } from "bun:sqlite";
 import type { Config } from "./config";
 import { netsFromEnv, nodeRequest } from "./nodes";
@@ -441,7 +442,7 @@ export async function startServer(o: ServerOptions = {}) {
     throw new HttpError(404, "Böyle bir uç yok.");
   };
 
-  const files = o.web === false ? new Map<string, Blob>() : await buildWeb();
+  const files = o.web === false ? new Map<string, WebFile>() : await buildWeb();
 
   const server = Bun.serve({
     port: o.port ?? 0,
@@ -462,8 +463,8 @@ export async function startServer(o: ServerOptions = {}) {
         res.headers.set("cache-control", "no-store");
       } else {
         const file = files.get(path === "/" ? "/index.html" : path);
-        res = file ? new Response(file) : new Response("Bulunamadı", { status: 404 });
-        res.headers.set("cache-control", file && path !== "/" ? "public, max-age=31536000, immutable" : "no-cache");
+        res = file ? new Response(file.body) : new Response("Bulunamadı", { status: 404 });
+        res.headers.set("cache-control", file?.cache ?? "no-cache");
       }
       for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.headers.set(k, v);
       return res;
@@ -482,6 +483,8 @@ export async function startServer(o: ServerOptions = {}) {
   };
 }
 
+interface WebFile { body: Blob; cache: string }
+
 async function buildWeb() {
   const out = await Bun.build({
     entrypoints: [`${import.meta.dir}/web/index.html`],
@@ -491,7 +494,15 @@ async function buildWeb() {
     define: { "process.env.NODE_ENV": '"production"' },
   });
   if (!out.success) throw new AggregateError(out.logs, "Arayüz derlenemedi");
-  return new Map(out.outputs.map((f) => [`/${f.path.replace(/^\.?\//, "")}`, f as Blob]));
+  // Derlenen dosyaların adında özet vardır, içerik değişince adı da değişir.
+  const files = new Map<string, WebFile>(out.outputs.map((f) => [`/${f.path.replace(/^\.?\//, "")}`, { body: f, cache: "public, max-age=31536000, immutable" }]));
+  // Ana ekrana eklenince kullanılan tanım ve simgeler sabit adlarla sunulur.
+  const pwa = `${import.meta.dir}/web/pwa`;
+  for (const name of await readdir(pwa)) files.set(`/${name}`, { body: Bun.file(`${pwa}/${name}`), cache: "public, max-age=86400" });
+  const page = await files.get("/index.html")!.body.text();
+  const links = '<link rel="manifest" href="/manifest.webmanifest"><link rel="apple-touch-icon" href="/icon-180.png"></head>';
+  files.set("/index.html", { body: new Blob([page.replace("</head>", links)], { type: "text/html;charset=utf-8" }), cache: "no-cache" });
+  return files;
 }
 
 /** SMS sağlayıcısına (ya da ona çeviren küçük bir köprüye) JSON gönderir. */
@@ -506,6 +517,7 @@ export const webhookSms = (url: string, token = ""): SendSms => async (to, text)
 };
 
 if (import.meta.main) {
+  process.umask(0o077); // veritabanını yalnızca bu kullanıcı okuyabilsin
   const { SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN, SMS_DEV } = process.env;
   const sendSms = SMS_WEBHOOK_URL
     ? webhookSms(SMS_WEBHOOK_URL, SMS_WEBHOOK_TOKEN)
@@ -526,4 +538,9 @@ if (import.meta.main) {
     trustProxy: process.env.TRUST_PROXY === "1",
   });
   console.log(`Perde çalışıyor: ${s.url}`);
+  for (const signal of ["SIGTERM", "SIGINT"] as const)
+    process.on(signal, () => {
+      s.stop();
+      process.exit(0);
+    });
 }

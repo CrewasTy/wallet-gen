@@ -49,7 +49,7 @@ export function ReportPage({ c, s, go, onBack }: Sub) {
       </section>
       <section class="panel">
         <h2>Sunucunun bilmedikleri</h2>
-        <p>Adın, arkadaşların, grupların, paylaşımların, mesajların, fotoğrafların ve engellediklerin. Hepsi cihazında şifrelenir, anahtarı yalnızca sendedir.</p>
+        <p>Adın, arkadaşların, grupların, işlerin, paylaşımların, mesajların, fotoğrafların ve engellediklerin. Hepsi cihazında şifrelenir, anahtarı yalnızca sendedir.</p>
         <p>Fotoğraflar{s.locker.seed ? " ve cüzdanla giriş kaydın" : ""} sunucuda ayrı kasalarda durur. Kime ait oldukları yazmaz.</p>
       </section>
       <section class="panel">

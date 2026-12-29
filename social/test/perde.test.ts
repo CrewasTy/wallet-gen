@@ -222,6 +222,30 @@ test("sunucu: imzasız, tekrar oynatılan ve anahtarsız istekler reddedilir", a
   expect((await real(...captured!)).status).toBe(401);
 });
 
+test("sunucu ayarları ve uygulama dosyaları", async () => {
+  const closed = await startServer({ operator: "Deneme", contact: "deneme@example.com" });
+  try {
+    expect(await (await fetch(`${closed.url}/api/config`)).json()).toEqual({ sms: false, nets: [], cryptoFees: false, operator: "Deneme", contact: "deneme@example.com" });
+    const page = await fetch(closed.url);
+    const html = await page.text();
+    expect(page.headers.get("cache-control")).toBe("no-cache");
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
+    // Özetli dosyalar kalıcı, adı değişmeyenler günlük önbelleğe girer.
+    const cache = async (path: string) => {
+      const res = await fetch(closed.url + path);
+      expect(res.status).toBe(200);
+      return res.headers.get("cache-control");
+    };
+    for (const [, path] of html.matchAll(/(?:src|href)="(\/[^"]+-[a-z0-9]{8}\.\w+)"/g)) expect(await cache(path!)).toContain("immutable");
+    const manifest = (await (await fetch(`${closed.url}/manifest.webmanifest`)).json()) as { icons: { src: string }[] };
+    expect(html).toContain('rel="manifest" href="/manifest.webmanifest"');
+    for (const path of ["/manifest.webmanifest", "/icon-180.png", ...manifest.icons.map((i) => i.src)]) expect(await cache(path)).toBe("public, max-age=86400");
+    expect((await fetch(`${closed.url}/server.ts`)).status).toBe(404);
+  } finally {
+    closed.stop();
+  }
+});
+
 test("görsel şifreli gider gelir; hesap silme her şeyi kaldırır", async () => {
   const [a, b] = [await user("A"), await user("B")];
   await befriend(a, b);

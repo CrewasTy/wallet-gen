@@ -6,8 +6,9 @@ import { MAX_NAME } from "../state";
 import { hasWallet, removeWallet, storeWallet } from "../wallet";
 import { link } from "./link";
 import { applyTheme, forgetTheme } from "./look";
+import { Notice, useConfig } from "./notice";
 import { MakePhrase } from "./words";
-import { Confirm, ErrorLine, PhoneSteps, useTask } from "./ui";
+import { Confirm, ErrorLine, Page, PhoneSteps, useTask } from "./ui";
 
 const STORE = "perde.key";
 export const deviceKey = () => localStorage.getItem(STORE) ?? "";
@@ -20,12 +21,24 @@ export const wipeDevice = () => {
 export const walletWarning = () =>
   hasWallet() ? " Bu cihazdaki cüzdan da silinir: cüzdan kelimelerini saklamadıysan içindeki para kalıcı olarak kaybolur." : "";
 
-export const saveDevice = (box: string) => localStorage.setItem(STORE, box);
+export const saveDevice = (box: string) => {
+  localStorage.setItem(STORE, box);
+  // Yer açmak isteyen tarayıcı anahtarı silmesin.
+  void navigator.storage?.persist?.().catch(() => {});
+};
 
 export const MIN_PASSWORD = 10;
 
 export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
-  const [view, setView] = useState<"welcome" | "phone" | "wallet" | "unlock">(hasDeviceKey() ? "unlock" : "welcome");
+  const [view, setView] = useState<"welcome" | "phone" | "wallet" | "unlock" | "notice">(hasDeviceKey() ? "unlock" : "welcome");
+  const phone = useConfig()?.sms !== false;
+  if (view === "notice")
+    return (
+      <main class="reading">
+        <Page title="Kurallar ve gizlilik" onBack={() => setView(hasDeviceKey() ? "unlock" : "welcome")} />
+        <Notice />
+      </main>
+    );
   return (
     <div class="gate">
       <div class="drape" aria-hidden="true" />
@@ -37,10 +50,13 @@ export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
             <p class="lead">Senin gizliliğin, bizim sunumumuz.</p>
             {link.waiting() && <p class="note">Bir davetle geldin. Girince seni bekliyor olacak.</p>}
             <div class="stack">
-              <button type="button" class="primary" onClick={() => setView("phone")}>Telefonla devam et</button>
-              <button type="button" onClick={() => setView("wallet")}>Cüzdanla devam et</button>
+              {phone && <button type="button" class="primary" onClick={() => setView("phone")}>Telefonla devam et</button>}
+              <button type="button" class={phone ? "" : "primary"} onClick={() => setView("wallet")}>Cüzdanla devam et</button>
             </div>
-            <p class="meta">Hangisiyle başlarsan başla, diğerini sonra bağlayabilirsin.</p>
+            <p class="meta">
+              {phone ? "Hangisiyle başlarsan başla, diğerini sonra bağlayabilirsin. " : "Cüzdanın yoksa bir dakikada burada oluşturursun. "}
+              Devam ederek <button type="button" class="link" onClick={() => setView("notice")}>kuralları ve gizlilik bildirimini</button> kabul edersin.
+            </p>
           </>
         )}
         {view === "phone" && <Phone onOpen={onOpen} back={() => setView("welcome")} />}

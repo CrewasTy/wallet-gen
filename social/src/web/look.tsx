@@ -20,7 +20,11 @@ export function applyTheme(theme = localStorage.getItem(STORE) ?? "auto") {
   else if (given) root.dataset.theme = given;
   else delete root.dataset.theme;
   localStorage.setItem(STORE, theme);
+  paintBar();
 }
+/** Telefonda durum çubuğu sayfanın zemin rengini alır. */
+const paintBar = () => document.querySelector('meta[name="theme-color"]')?.setAttribute("content", getComputedStyle(document.body).backgroundColor);
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paintBar);
 export const forgetTheme = () => localStorage.removeItem(STORE);
 
 /** Uygulamanın arkasındaki zemin. Üstüne tema renginden bir tül iner; inceliği `level` ile seçilir, zeminin tonuna göre ayarlanır. */

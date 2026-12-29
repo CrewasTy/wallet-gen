@@ -220,6 +220,7 @@ const ICONS = {
   star: "m12 4 2.4 5 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8z",
   pin: "M9 4h6l-.75 5.5L17.5 13h-11l3.25-3.5zM12 13v7",
   phone: "M7.5 3.5h9v17h-9zM11 17.5h2",
+  info: "M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17zM12 11v5.25M12 7.75h.01",
 } as const;
 export const Icon = ({ name }: { name: keyof typeof ICONS }) => (
   <svg class={`icon icon-${name}`} viewBox="0 0 24 24" aria-hidden="true"><path d={ICONS[name]} /></svg>
