@@ -4,8 +4,9 @@ import { contactUrl } from "../src/config";
 import { fromUtf8, unb64, utf8 } from "../src/crypto";
 import { askToJoin, createGroup, decodeGroupLink, groupLink, inviteToGroup } from "../src/groups";
 import { isPushService } from "../src/push";
+import * as P from "../src/posts";
 import * as S from "../src/state";
-import { settle, world } from "./world";
+import { breakUp, settle, world } from "./world";
 
 const DELAY = 60;
 const rings: { path: string; headers: Headers; body: string }[] = [];
@@ -79,23 +80,24 @@ test("uygulamaya bakan kişiye bildirim gitmez; arka planda duran cihaz engellem
   expect(rings).toHaveLength(1);
 });
 
-test("yalnızca kişisel şeyler: paylaşım ve beğeni çalmaz; yanıt, davet ve katılım isteği çalar", async () => {
+test("yalnızca kişisel şeyler: paylaşım ve beğeni çalmaz; yorum, davet ve katılım isteği çalar", async () => {
   const { a, b } = await pair();
-  const own = await b.mutate((s, k) => S.addPost(s, k, { text: "B'nin paylaşımı", days: 7 }));
+  const own = await b.mutate((s, k) => P.addPost(s, k, { text: "B'nin paylaşımı", days: 7 }));
   await settle(b, a);
-  await a.mutate((s, k) => S.addPost(s, k, { text: "herkese", days: 7 }));
-  await a.mutate((s, k) => S.toggleReact(s, k, own));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "herkese", days: 7 }));
+  const [post, page] = [S.get(a.state.posts, own)!, a.state.contacts[b.keys.id]!.page!];
+  await a.like(own, post, page);
   await a.flush();
   await wait();
   expect(rings).toHaveLength(0);
-  await a.mutate((s) => S.addReply(s, own, b.keys.id, "çok güzel"));
+  await a.say(own, post, page, "çok güzel");
   await a.flush();
   await wait();
   expect(rings).toHaveLength(1);
   await b.sync();
   const group = (c: typeof a) => c.mutate((s, k) => createGroup(s, k, { name: "Grup", about: "", rule: { kind: "invite" } }));
   const theirs = await group(a);
-  await a.mutate((s, k) => inviteToGroup(s, k, theirs, b.keys.id));
+  await a.mutate((s, k) => inviteToGroup(s, theirs, b.keys.id));
   await a.flush();
   await wait();
   expect(rings).toHaveLength(2);
@@ -116,7 +118,7 @@ test("çıkarılan arkadaş çaldıramaz; kapatınca adres silinir ve arkadaşla
   const stolen = S.get(a.state.contacts, b.keys.id)!;
   expect(stolen.bell).toBeDefined();
   expect(S.get(c.state.contacts, b.keys.id)!.bell).toBe(stolen.bell);
-  await b.mutate((s) => S.removeContact(s, a.keys.id));
+  await b.mutate((s) => breakUp(s, a.keys.id));
   await b.flush();
   const res = await fetch(`${srv.url}/api/send/${stolen.mb}`, { method: "POST", headers: { "x-token": stolen.bell! }, body: new Uint8Array(2048) });
   expect(res.status).toBe(403);

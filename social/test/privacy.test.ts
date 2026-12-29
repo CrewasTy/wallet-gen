@@ -3,9 +3,11 @@ import { Client } from "../src/client";
 import { changeDevice, createPhrase, decodeInvite, deriveKeys, deviceBox, lockWithPassword, newId, openDevice, setPanic, unlockWithPassword } from "../src/crypto";
 import * as G from "../src/groups";
 import { DYES, ebruOf, newEbru } from "../src/look";
+import * as F from "../src/follow";
+import * as P from "../src/posts";
 import * as S from "../src/state";
 import { cleanLinks, hasSecretWords, splitLinks } from "../src/text";
-import { PASS, dms, settle, texts, world } from "./world";
+import { PASS, breakUp, dms, settle, texts, world } from "./world";
 
 const { srv, confirm, nextPhone, user, invite, befriend, dump } = await world();
 afterAll(() => srv.stop());
@@ -83,31 +85,31 @@ test("engelleme: ilişki kopar, sonra gelen hiçbir şey işlenmez, kaldırılı
   await join(a, c, third);
   await join(b, c, third);
   await settle(a, b, c);
-  await b.mutate((s, k) => (S.addPost(s, k, { text: "önce", group: third, days: 7 }), S.sendDm(s, a.keys.id, "selam")));
+  await b.mutate((s, k) => (P.addPost(s, k, { text: "önce", group: third, days: 7 }), S.sendDm(s, a.keys.id, "selam")));
   await settle(b, a, c);
   expect(texts(a)).toEqual(["önce"]);
 
-  await a.mutate((s, k) => S.block(s, k, b.keys.id, "Bora"));
+  await a.mutate((s, k) => F.block(s, k, b.keys.id, "Bora"));
   await settle(a, b, c);
-  expect([texts(a), dms(a), S.friends(a.state).length]).toEqual([[], [], 0]);
+  expect([texts(a), dms(a), F.friends(a.state).length]).toEqual([[], [], 0]);
   expect(S.get(a.state.groups, theirs)).toBeUndefined();
   expect(a.state.groups[mine]!.members).toHaveLength(1);
   expect(a.state.groups[third]!.members).toHaveLength(3);
 
-  await b.mutate((s, k) => S.addPost(s, k, { text: "sonra", group: third, days: 7 }));
-  await a.mutate((s, k) => S.addPost(s, k, { text: "engellenen görmesin", group: third, days: 7 }));
-  await b.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
+  await b.mutate((s, k) => P.addPost(s, k, { text: "sonra", group: third, days: 7 }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "engellenen görmesin", group: third, days: 7 }));
+  await b.mutate((s, k) => F.follow(s, k, decodeInvite(invite(a))));
   await settle(b, a, c, b);
   expect(texts(a)).toEqual(["engellenen görmesin"]);
   expect(texts(b)).toEqual(["sonra", "önce"]);
   expect(texts(c)).toEqual(["engellenen görmesin", "sonra", "önce"]);
   expect(S.get(a.state.contacts, b.keys.id)).toBeUndefined();
 
-  await a.mutate((s) => S.unblock(s, b.keys.id));
-  await b.mutate((s) => S.removeContact(s, a.keys.id));
-  await b.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
+  await a.mutate((s) => F.unblock(s, b.keys.id));
+  await b.mutate((s) => breakUp(s, a.keys.id));
+  await b.mutate((s, k) => F.follow(s, k, decodeInvite(invite(a))));
   await settle(b, a);
-  expect(S.get(a.state.contacts, b.keys.id)?.status).toBe("incoming");
+  expect(S.get(a.state.contacts, b.keys.id)?.fan).toBe("asked");
 });
 
 test("kelime tuzağı ve izleme kodları: cüzdan kelimeleri gönderilemez, bağlantılar temizlenir", async () => {
@@ -116,7 +118,7 @@ test("kelime tuzağı ve izleme kodları: cüzdan kelimeleri gönderilemez, bağ
   const words = createPhrase(12);
   for (const text of [words, `al bunlar:\n${words.split(" ").map((w, i) => `${i + 1}) ${w}`).join("\n")}`])
     await expect(a.mutate((s) => S.sendDm(s, b.keys.id, text))).rejects.toThrow("dolandırıcı");
-  await expect(a.mutate((s, k) => S.addPost(s, k, { text: words.toUpperCase(), days: 1 }))).rejects.toThrow("dolandırıcı");
+  await expect(a.mutate((s, k) => P.addPost(s, k, { text: words.toUpperCase(), days: 1 }))).rejects.toThrow("dolandırıcı");
   expect(hasSecretWords("The weather is nice and I will always enjoy the garden with my family this summer")).toBe(false);
   await a.mutate((s) => S.sendDm(s, b.keys.id, "bak https://ornek.com/a?utm_source=x&id=5&fbclid=z."));
   await settle(a, b);
@@ -125,8 +127,8 @@ test("kelime tuzağı ve izleme kodları: cüzdan kelimeleri gönderilemez, bağ
   // Kiril а ile yazılmış sahte adres olduğu gibi görünmez
   expect(splitLinks("(https://аpple.com/x)").map((p) => p.text)).toEqual(["(", "xn--pple-43d.com/x", ")"]);
   // Aynı adı kullanan yabancı fark edilir
-  expect(S.namesake(b.state, "yabancı", "DENİZ ")?.name).toBe("Deniz");
-  expect(S.namesake(b.state, a.keys.id, "Deniz")).toBeUndefined();
+  expect(F.namesake(b.state, "yabancı", "DENİZ ")?.name).toBe("Deniz");
+  expect(F.namesake(b.state, a.keys.id, "Deniz")).toBeUndefined();
 });
 
 test("grup: üye bildirir, yalnızca sahibi herkesten kaldırır", async () => {
@@ -134,15 +136,15 @@ test("grup: üye bildirir, yalnızca sahibi herkesten kaldırır", async () => {
   const id = await a.mutate((s, k) => G.createGroup(s, k, { name: "Kulüp", about: "", rule: { kind: "free" } }));
   for (const x of [b, c]) await x.mutate((s, k) => G.askToJoin(s, k, G.decodeGroupLink(G.groupLink(a.state, a.keys, id))));
   await settle(b, c, a);
-  const post = await b.mutate((s, k) => S.addPost(s, k, { text: "kötü", group: id, days: 7 }));
+  const post = await b.mutate((s, k) => P.addPost(s, k, { text: "kötü", group: id, days: 7 }));
   await settle(b, a, c);
   await c.mutate((s) => G.reportPost(s, post, "rahatsız edici"));
-  await c.mutate((s, k) => S.deletePost(s, k, post, true)); // üye yalnızca kendinden kaldırabilir
+  await c.mutate((s, k) => P.deletePost(s, k, post, true)); // üye yalnızca kendinden kaldırabilir
   await settle(c, a, b);
   expect(S.live(a.state.reports).map(([, r]) => [r.post, r.from, r.why])).toEqual([[post, c.keys.id, "rahatsız edici"]]);
   expect(S.live(b.state.reports)).toHaveLength(0);
   expect(texts(b)).toEqual(["kötü"]);
-  await a.mutate((s, k) => S.deletePost(s, k, post, true));
+  await a.mutate((s, k) => P.deletePost(s, k, post, true));
   await settle(a, b, c);
   expect([a, b, c].map(texts)).toEqual([[], [], []]);
   expect(S.live(a.state.reports)).toHaveLength(0); // bildirim paylaşımla birlikte kapanır
@@ -188,7 +190,7 @@ test("arka plan: seçim cihazlar arasında gezer, tanınmayan zemin yok sayılı
   await phone.sync();
   expect(phone.state.look).toMatchObject({ theme: "dark", wall: a.state.look.wall, level: 2 });
 
-  await a.mutate((s, k) => S.addPost(s, k, { text: "zeminli", days: 1, bg: "gul.42" }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "zeminli", days: 1, bg: "gul.42" }));
   await settle(a, b);
   expect(S.live(b.state.posts)[0]![1].bg).toBe("gul.42");
   for (const bg of ["url(https://izle.me)", "yok.1", "gul.42;", "constructor.1", "gul.123456", 5]) expect(ebruOf(bg)).toBeUndefined();
@@ -219,8 +221,8 @@ test("gizlilik raporu: sunucu kendi kaydını eksiksiz ve yalnızca sahibine gö
   // Sunucunun sütunları. Buraya bir şey eklenirse "Gizlilik raporu" sayfası da güncellenmeli.
   const columns = srv.db.query<{ t: string; c: string }, []>("SELECT m.name t, group_concat(p.name, ' ') c FROM sqlite_master m, pragma_table_info(m.name) p WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' GROUP BY m.name").all();
   expect(Object.fromEntries(columns.map((x) => [x.t, x.c]))).toEqual({
-    mailbox: "id day key", token: "mb hash exp bell", push: "id mb data", vault: "mb version data", envelope: "id mb day data", blob: "id exp del data",
-    phone: "hash mb backup card", locker: "id day data", meta: "key value",
+    mailbox: "id day key", token: "mb hash exp kind", push: "id mb data", vault: "mb version data", envelope: "id mb day data door", blob: "id exp del data",
+    phone: "hash mb backup card", locker: "id day data", meta: "key value", page: "id day rev pass data", talk: "id page exp closed v", say: "n talk id del data", likes: "talk id",
   });
 });
 

@@ -4,13 +4,15 @@ import { b64, signDetached, utf8 } from "../src/crypto";
 import { exportData } from "../src/export";
 import * as G from "../src/groups";
 import * as J from "../src/jobs";
+import * as F from "../src/follow";
+import * as P from "../src/posts";
 import * as S from "../src/state";
-import { settle, texts, world } from "./world";
+import { breakUp, settle, texts, world } from "./world";
 
 const { srv, user, befriend, forge, dump } = await world();
 afterAll(() => srv.stop());
 
-const DRAFT: J.JobDraft = { title: "Logo tasarımı", text: "Üç taslak, iki düzeltme.", price: "3.000 TL", days: 7, friends: true, groups: [] };
+const DRAFT: J.JobDraft = { title: "Logo tasarımı", text: "Üç taslak, iki düzeltme.", price: "3.000 TL", days: 7, fans: true, groups: [] };
 const TERMS: J.Terms = { work: "Kahve dükkânı logosu", price: "3.000 TL", due: "2027-01-14", plan: "half", fixes: 2, how: "TR00 0000 Ada" };
 const put = (c: Client, o: Partial<J.JobDraft> = {}, id?: string) => c.mutate((s, k) => J.saveJob(s, k, { ...DRAFT, ...o }, id));
 const seen = (c: Client) => J.shelf(c.state).map(([, j]) => j.title).sort();
@@ -32,7 +34,7 @@ test("vitrin yalnızca seçilenlere gider, yeni gelene ve çıkana göre güncel
   await befriend(ada, bora);
   const g = await group(ada, {}, cem);
   const logo = await put(ada);
-  const site = await put(ada, { title: "Site kurulumu", friends: false, groups: [g] });
+  const site = await put(ada, { title: "Site kurulumu", fans: false, groups: [g] });
   await settle(ada, bora, cem);
   expect(seen(bora)).toEqual(["Logo tasarımı"]);
   expect(seen(cem)).toEqual(["Site kurulumu"]);
@@ -47,7 +49,7 @@ test("vitrin yalnızca seçilenlere gider, yeni gelene ve çıkana göre güncel
 
   // Düzenleme, kişileri daraltma ve kaldırma karşıya yansır
   await put(ada, { title: "Logo ve kartvizit" }, logo);
-  await put(ada, { title: "Site kurulumu", friends: true }, site);
+  await put(ada, { title: "Site kurulumu", fans: true }, site);
   await settle(ada, bora, cem, dila);
   expect(seen(bora)).toEqual(["Logo ve kartvizit", "Site kurulumu"]);
   expect(seen(cem)).toEqual([]);
@@ -56,12 +58,12 @@ test("vitrin yalnızca seçilenlere gider, yeni gelene ve çıkana göre güncel
   expect(seen(bora)).toEqual(["Site kurulumu"]);
 
   // Arkadaşlık bitince vitrin de kapanır
-  await bora.mutate((s) => S.removeContact(s, ada.keys.id));
+  await bora.mutate((s) => breakUp(s, ada.keys.id));
   expect(seen(bora)).toEqual([]);
   await settle(bora, ada);
   expect(S.live(bora.state.jobs)).toHaveLength(0);
   expect(dump()).not.toContain("Site kurulumu");
-  await expect(put(ada, { friends: false })).rejects.toThrow("Kimlerin");
+  await expect(put(ada, { fans: false })).rejects.toThrow("Kimlerin");
   await expect(put(ada, { price: " " })).rejects.toThrow("ücret");
 });
 
@@ -72,7 +74,7 @@ test("bağlantı yokken değiştirilen vitrin herkese son haliyle ulaşır", asy
   await settle(ada, bora, cem);
   ada.flush = async () => {};
   const job = await put(ada);
-  await put(ada, { friends: false, groups: [g] }, job);
+  await put(ada, { fans: false, groups: [g] }, job);
   await put(ada, { title: "Son hali" }, job);
   delete (ada as Partial<Client>).flush;
   await settle(ada, bora, cem);
@@ -92,7 +94,7 @@ test("iş baştan sona: teklif, değişiklik, ödeme, düzeltme, onay ve referan
     expect(J.dealOf(ada.state, o).steps.map(([id, x]) => [id, x.t])).toEqual(J.dealOf(bora.state, o).steps.map(([id, x]) => [id, x.t]));
   };
   await both("asked");
-  expect(J.news(ada.state, o)).toBe(1);
+  expect(J.freshSteps(ada.state, o)).toBe(1);
   await ada.mutate((s) => S.markSeen(s, o));
   expect(J.waitingOrders(ada.state)).toBe(0);
   expect(ada.state.orders[o]).toMatchObject({ selling: true, name: "Bora", title: "Logo tasarımı" });
@@ -189,7 +191,7 @@ test("arkadaş olmayan grup üyesiyle iş, grup bitse de tamamlanır", async () 
   const [ada, bora, cem] = await Promise.all([user("Ada"), user("Bora"), user("Cem")]);
   const g = await group(ada, {}, bora, cem);
   await settle(ada, bora, cem);
-  const job = await put(bora, { friends: false, groups: [g] });
+  const job = await put(bora, { fans: false, groups: [g] });
   await settle(bora, ada, cem);
   const o = await cem.mutate((s) => J.askFor(s, job, "Bana da"));
   await settle(cem, bora);
@@ -202,7 +204,7 @@ test("arkadaş olmayan grup üyesiyle iş, grup bitse de tamamlanır", async () 
   expect(bora.state.jobs[job]!.groups).toEqual([]);
   await ada.mutate((s, k) => G.leaveGroup(s, k, g));
   await settle(ada, bora, cem);
-  await cem.mutate(S.rotateToken);
+  await cem.mutate(F.renewLinks);
   await settle(cem, bora);
   const offer = await step(bora, o, "offer", { terms: TERMS });
   await settle(bora, cem);
@@ -231,12 +233,12 @@ test("kalkmış işe gelen istek bekletilmez, arkadaşlık biterken iş sürer, 
   expect(stage(bora, late)).toBe("ended");
   expect(J.dealOf(bora.state, late).steps.at(-1)![1].text).toContain("vitrinde değil");
 
-  await ada.mutate((s) => S.removeContact(s, bora.keys.id));
+  await ada.mutate((s) => breakUp(s, bora.keys.id));
   await settle(ada, bora);
   await step(bora, o, "say", { text: "Arkadaş değiliz ama iş sürüyor" });
   await settle(bora, ada);
   expect(J.dealOf(ada.state, o).steps.at(-1)![1].text).toContain("iş sürüyor");
-  await ada.mutate((s, k) => S.block(s, k, bora.keys.id, "Bora"));
+  await ada.mutate((s, k) => F.block(s, k, bora.keys.id, "Bora"));
   await settle(ada, bora);
   expect(stage(bora, o)).toBe("ended");
   expect(S.live(ada.state.orders)).toHaveLength(0);
@@ -246,9 +248,9 @@ test("grup kapağı, sabit paylaşım ve sessize alma", async () => {
   const [ada, bora, cem] = await Promise.all([user("Ada"), user("Bora"), user("Cem")]);
   const g = await group(ada, { cover: "nar.12" }, bora);
   expect(bora.state.groups[g]).toMatchObject({ cover: "nar.12", total: 2 });
-  const old = await ada.mutate((s, k) => S.addPost(s, k, { text: "Kurallar", group: g, days: 7 }));
+  const old = await ada.mutate((s, k) => P.addPost(s, k, { text: "Kurallar", group: g, days: 7 }));
   await ada.mutate((s, k) => G.pinPost(s, k, old, true));
-  await ada.mutate((s, k) => S.addPost(s, k, { text: "Selam", group: g, days: 7 }));
+  await ada.mutate((s, k) => P.addPost(s, k, { text: "Selam", group: g, days: 7 }));
   await settle(ada, bora);
   expect(bora.state.groups[g]!.pin).toBe(old);
   expect(S.freshIn(bora.state, bora.keys, g)).toBe(2);
@@ -260,7 +262,7 @@ test("grup kapağı, sabit paylaşım ve sessize alma", async () => {
   await enter(ada, g, cem);
   expect(texts(cem)).toEqual(["Kurallar"]);
   expect(cem.state.posts[old]!.ts).toBe(ada.state.posts[old]!.ts);
-  await ada.mutate((s, k) => S.deletePost(s, k, old, true));
+  await ada.mutate((s, k) => P.deletePost(s, k, old, true));
   await settle(ada, cem);
   expect(texts(cem)).toEqual([]);
 
@@ -280,15 +282,15 @@ test("yalnızca sahibinin paylaştığı grupta üyeler birbirini görmez", asyn
   expect(bora.state.groups[g]!.total).toBe(3);
   expect(JSON.stringify(bora.state)).not.toContain(cem.keys.id);
 
-  const p = await ada.mutate((s, k) => S.addPost(s, k, { text: "Ders 1", group: g, days: 7 }));
+  const p = await ada.mutate((s, k) => P.addPost(s, k, { text: "Ders 1", group: g, days: 7 }));
   await settle(ada, bora, cem);
   expect([texts(bora), texts(cem)]).toEqual([["Ders 1"], ["Ders 1"]]);
-  await bora.mutate((s, k) => S.addGroupReply(s, k, p, "Sorum var"));
+  await bora.mutate((s, k) => P.addReply(s, k, p, "Sorum var"));
   await settle(bora, ada, cem);
   expect(S.live(ada.state.replies)).toHaveLength(1);
   expect(S.live(cem.state.replies)).toHaveLength(0);
 
-  await expect(bora.mutate((s, k) => S.addPost(s, k, { text: "Ben de", group: g, days: 7 }))).rejects.toThrow("yalnızca sahibi");
+  await expect(bora.mutate((s, k) => P.addPost(s, k, { text: "Ben de", group: g, days: 7 }))).rejects.toThrow("yalnızca sahibi");
   await bora.mutate((s) => S.queue(s, S.cardOf(s, ada.keys.id)!, "post", { text: "Zorla", exp: 0, group: g }));
   await settle(bora, ada);
   expect(texts(ada)).toEqual(["Ders 1"]);
@@ -300,7 +302,7 @@ test("açık grup sahibine özel gruba çevrilince eski paylaşımlar silinmez",
   const [ada, bora, cem] = await Promise.all([user("Ada"), user("Bora"), user("Cem")]);
   const g = await group(ada, {}, bora, cem);
   await settle(ada, bora, cem);
-  await cem.mutate((s, k) => S.addPost(s, k, { text: "Merhaba", group: g, days: 7 }));
+  await cem.mutate((s, k) => P.addPost(s, k, { text: "Merhaba", group: g, days: 7 }));
   await settle(cem, ada, bora);
   await ada.mutate((s, k) => G.editGroup(s, k, g, { name: "Mahalle", about: "", rule: { kind: "free" }, solo: true }));
   await settle(ada, bora);

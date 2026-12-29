@@ -12,6 +12,9 @@ export interface Config {
   contact: string;
 }
 
+/** Bir profil sayfasındaki paylaşımlardan en çok bu kadarının yorum kutusu olur. */
+export const MAX_TALKS = 3000;
+
 /** İletişim bilgisinin adresi: site ya da e-posta. Başka bir şey yazılmışsa boş döner. */
 export const contactUrl = (text: string) =>
   /^https:\/\/[^\s<>]+$/.test(text) ? text : /^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(text) ? `mailto:${text}` : "";

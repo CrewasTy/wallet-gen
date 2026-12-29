@@ -1,15 +1,15 @@
 // Uygulaması değiştirilmiş, kötü niyetli bir arkadaş ya da grup üyesi ne yollarsa yollasın hesap çalışmaya devam eder.
-import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { type Message, b64, createPhrase, deriveKeys, newId, random } from "../src/crypto";
 import { exportData } from "../src/export";
 import * as G from "../src/groups";
 import * as J from "../src/jobs";
+import * as F from "../src/follow";
+import * as P from "../src/posts";
 import * as S from "../src/state";
 import { priceText } from "../src/wallet";
-import { settle, texts, world } from "./world";
+import { breakUp, settle, texts, world } from "./world";
 
-// Binlerce mesajla denenir; yavaş ya da meşgul bilgisayarda varsayılan 5 saniye yetmeyebilir.
-setDefaultTimeout(30_000);
 const { srv, user, befriend, forge } = await world();
 afterAll(() => srv.stop());
 
@@ -18,7 +18,7 @@ const k = deriveKeys(createPhrase());
 const person = (name: string) => ({ sign: b64(random(32)), box: b64(random(32)), mb: b64(random(32)), token: b64(random(16)), name });
 const friend = (s: S.State, name: string) => {
   const p = person(name);
-  s.contacts[p.sign] = { ...p, u: 1, status: "active", reqId: newId(), epoch: 0, tokenTs: 0, nameTs: 0 };
+  s.contacts[p.sign] = { ...p, u: 1, follow: "on", fan: "on", reqId: newId(), askId: newId(), followTs: 0, fanTs: 0, infoTs: 0 };
   return p;
 };
 const from = (sign: string) => (t: string, b: unknown, ts = Date.now()): Message => ({ id: newId(), t, ts, from: sign, to: k.id, b: b as Message["b"] });
@@ -54,7 +54,7 @@ test("kalabalık gruba topluca katılım hesabı doldurmaz; üye başına tek ve
 test("aynı anda katılan herkes sabit paylaşımı alır; çıkarılıp geri alınan üye kalır", async () => {
   const [a, b, c, d] = await Promise.all(["Ada", "Bora", "Cem", "Defne"].map((n) => user(n)));
   const g = await a!.mutate((s, key) => G.createGroup(s, key, { name: "Kulüp", about: "", rule: { kind: "free" } }));
-  const post = await a!.mutate((s, key) => S.addPost(s, key, { text: "kurallar", days: 0, group: g }));
+  const post = await a!.mutate((s, key) => P.addPost(s, key, { text: "kurallar", days: 0, group: g }));
   await a!.mutate((s, key) => G.pinPost(s, key, post, true));
   const link = G.decodeGroupLink(G.groupLink(a!.state, a!.keys, g));
   for (const x of [b!, c!, d!]) {
@@ -107,8 +107,8 @@ test("silinmiş kayıtların izleri hesabı doldurursa içerik değil, eski izle
 test("mesaj yağdıran hesabı kilitleyemez, başkalarının yazdıklarını sildiremez; engelleyince yükü kalkar", () => {
   const s = S.newState("Ada");
   const [good, bad] = [friend(s, "Bora"), friend(s, "Mal")];
-  const post = S.addPost(s, k, { text: "benim", days: 0 });
-  const job = J.saveJob(s, k, { title: "İş", text: "", price: "1 TL", days: 1, friends: true, groups: [] });
+  const post = P.addPost(s, k, { text: "benim", days: 0 });
+  const job = J.saveJob(s, k, { title: "İş", text: "", price: "1 TL", days: 1, fans: true, groups: [] });
   J.spread(s, k);
   S.apply(s, k, from(good.sign)("dm", { text: "eski ama değerli", days: 0 }, Date.now() - S.DAY));
   const evil = from(bad.sign);
@@ -129,7 +129,7 @@ test("mesaj yağdıran hesabı kilitleyemez, başkalarının yazdıklarını sil
   // Sınıra gelmeden engellenirse ondan geriye mesaj da silinme izi de kalmaz
   for (let i = 0; i < 300; i++) S.apply(s, k, evil("dm", { text: "x".repeat(900), days: 0 }));
   const flooded = Object.keys(s.dms).length;
-  S.block(s, k, bad.sign, "Mal");
+  F.block(s, k, bad.sign, "Mal");
   expect(flooded - Object.keys(s.dms).length).toBeGreaterThanOrEqual(300);
   S.apply(s, k, evil("dm", { text: "yine ben", days: 0 }));
   expect(S.live(s.dms)).toHaveLength(1);
@@ -139,7 +139,7 @@ test("izinsiz ya da yeniden oynatılan mesajlar işlemez", async () => {
   const [a, b] = [await user("Ada"), await user("Bora")];
   await befriend(a, b);
   const g = await b.mutate((s, key) => G.createGroup(s, key, { name: "Kulüp", about: "", rule: { kind: "invite" } }));
-  await b.mutate((s, key) => G.inviteToGroup(s, key, g, a.keys.id));
+  await b.mutate((s, key) => G.inviteToGroup(s, g, a.keys.id));
   await settle(b, a);
   // Davet kabul edilmeden üye yapılamaz
   const info = { g, rev: 9, name: "Zorla", rule: { kind: "free" }, total: 2, members: [{ ...S.myCard(b.state, b.keys), name: "Bora" }, { ...S.myCard(a.state, a.keys), name: "Ada" }] };
@@ -151,19 +151,19 @@ test("izinsiz ya da yeniden oynatılan mesajlar işlemez", async () => {
   expect(a.state.groups[g]!.status).toBe("member");
 
   // Kısaltılmış süre, eski mesaj yeniden oynatılarak uzatılamaz
-  const id = await b.mutate((s, key) => S.addPost(s, key, { text: "bir günlük", days: 7 }));
+  const id = await b.mutate((s, key) => P.addPost(s, key, { text: "bir günlük", days: 7 }));
   const old = Date.now();
-  await b.mutate((s, key) => S.setPostDays(s, key, id, 1));
+  await b.mutate((s, key) => P.setPostDays(s, key, id, 1));
   await settle(b, a);
   await forge(b, a, "expire", { id, exp: 0 }, { ts: old });
   await settle(a);
   expect(S.get(a.state.posts, id)!.exp).toBe(S.get(b.state.posts, id)!.exp);
 
   // Arkadaşlık bitip yeniden kurulunca öncekinin zarfları işlemez
-  await a.mutate((s) => S.removeContact(s, b.keys.id));
+  await a.mutate((s) => breakUp(s, b.keys.id));
   await settle(a, b);
   await befriend(a, b);
-  a.state.contacts[b.keys.id]!.epoch = Date.now() + 2 * 3_600_000;
+  a.state.contacts[b.keys.id]!.followTs = Date.now() + 2 * 3_600_000;
   await forge(b, a, "dm", { text: "eski", days: 7 });
   await settle(a);
   expect(S.live(a.state.dms)).toEqual([]);
@@ -183,7 +183,7 @@ test("birikenler tek kayıtla alınır; gönderim sürerken yapılan değişikli
 
   const rule = { kind: "invite" as const };
   const g = await a.mutate((s, key) => G.createGroup(s, key, { name: "Sıfır", about: "", rule }));
-  await a.mutate((s, key) => G.inviteToGroup(s, key, g, b.keys.id));
+  await a.mutate((s, key) => G.inviteToGroup(s, g, b.keys.id));
   await settle(a, b);
   await b.mutate((s, key) => G.answerInvite(s, key, g));
   await settle(b, a, b);
@@ -219,11 +219,11 @@ const dice = (seed: number) => () => {
 
 /** Her mesaj türünün okunan alanları. */
 const KINDS: Record<string, string> = {
-  request: "card name inv", accept: "re token name phone bell", token: "token bell", bye: "", profile: "name phone bell",
-  post: "text exp img bg group at", delete: "id", expire: "id exp", seen: "on", read: "id", react: "post on", reply: "post text",
+  request: "card name inv fan", me: "at re fan fol name photo token page open show phone bell", token: "token", bye: "re", hi: "",
+  note: "k on post id re text name card", post: "text exp img bg group at tk sig name of", delete: "id", expire: "id exp sig", seen: "on", read: "id", react: "post on", reply: "post text",
   dm: "text days img once", undm: "id", opened: "id", ginvite: "g name about cover photo", gjoin: "g card name", gpay: "g note hash sig",
   gleave: "g", gname: "g name", greport: "g post why", ginfo: "g rev name about cover photo rule solo pin total members",
-  goffer: "g name about cover photo rule", gno: "g reason", job: "j rev title text price days img friends groups refs", jobdel: "j g",
+  goffer: "g name about cover photo rule", gno: "g reason", job: "j rev title text price days img fans groups refs", jobdel: "j g",
   jask: "j text", jstep: "o t text img re terms ref", bilinmeyen: "g id", __proto__x: "id",
 };
 
@@ -237,11 +237,11 @@ test("bozuk mesajlar hesabı ve ekranda gösterilenleri bozmaz", async () => {
   await a.mutate((s, k) => G.askToJoin(s, k, G.decodeGroupLink(G.groupLink(b.state, b.keys, theirs))));
   await settle(a, b);
   const them = b.keys.id;
-  const work = { title: "İş", text: "", price: "1 TL", days: 1, friends: true, groups: [mine, theirs] };
+  const work = { title: "İş", text: "", price: "1 TL", days: 1, fans: true, groups: [mine, theirs] };
   const [sells, buys] = [await a.mutate((s, k) => J.saveJob(s, k, work)), await b.mutate((s, k) => J.saveJob(s, k, work))];
-  await a.mutate((s, k) => S.addPost(s, k, { text: "arkadaşlara", days: 0 }));
-  await a.mutate((s, k) => S.addPost(s, k, { text: "gruba", days: 0, group: mine }));
-  await b.mutate((s, k) => S.addPost(s, k, { text: "onun grubuna", days: 0, group: theirs }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "arkadaşlara", days: 0 }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "gruba", days: 0, group: mine }));
+  await b.mutate((s, k) => P.addPost(s, k, { text: "onun grubuna", days: 0, group: theirs }));
   await a.mutate((s) => S.sendDm(s, b.keys.id, "selam"));
   await settle(a, b);
   await a.mutate((s) => J.askFor(s, buys, "isterim"));
@@ -269,14 +269,14 @@ test("bozuk mesajlar hesabı ve ekranda gösterilenleri bozmaz", async () => {
     const r = dice(seed);
     const pick = <T>(list: readonly T[]) => list[Math.floor(r() * list.length)]!;
     const s: S.State = JSON.parse(start);
-    if (r() < 0.1) s.contacts[them]!.status = pick(["pending", "incoming"]);
+    if (r() < 0.2) Object.assign(s.contacts[them]!, { follow: pick(["asked", "on", undefined]), fan: pick(["asked", "on"]) });
     const ids = [s.posts, s.dms, s.groups, s.jobs, s.orders, s.steps, s.replies].flatMap((m) => Object.keys(m));
     const fine: Record<string, () => unknown> = {
       g: () => pick([mine, theirs, paid, other]), id: () => pick(ids), post: () => pick(Object.keys(s.posts)), group: () => pick([mine, theirs, undefined]), j: () => pick([sells, buys]),
       o: () => pick(Object.keys(s.orders)), re: () => pick([...ids, s.contacts[them]!.reqId]), t: () => pick(["offer", "yes", "no", "paid", "got", "give", "fix", "done", "say", "end", "ref"]),
       rev: () => Math.floor(r() * 1e6), rule: () => pick([{ kind: "free" }, { kind: "fee", price: "5", how: "x" }, { kind: "paid", price: { asset: "yok", amount: "5", address: "x" } }]),
       members: () => members, total: () => 2, solo: () => false, card: () => card, exp: () => 0, days: () => 7, at: () => Date.now(), terms: () => terms, groups: () => [mine, theirs], refs: () => [],
-      friends: () => true, on: () => true, once: () => true, token: () => card.token, bell: () => card.token, inv: () => s.token.v, cover: () => "ebru:gul:1", hash: () => "a".repeat(64), sig: () => "A".repeat(86),
+      fans: () => true, fan: () => r() < 0.8, fol: () => r() < 0.8, k: () => pick(["like", "say", "share", "answer"]), page: () => ({ id: card.sign, key: card.box }), tk: () => card.box, on: () => true, once: () => true, token: () => card.token, bell: () => card.token, inv: () => s.token.v, cover: () => "ebru:gul:1", hash: () => "a".repeat(64), sig: () => "A".repeat(86),
     };
     const junk = (depth = 0): unknown => pick<() => unknown>([
       () => pick(["", " ", "x", "9999-99-99", "photo", "__proto__", "constructor", "\u202e\u0000", "🙂".repeat(50), "a".repeat(9000)]),

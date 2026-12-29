@@ -1,8 +1,9 @@
-// İş vitrini ve anlaşmalar. Vitrin yalnızca seçilen arkadaş ve gruplara gider; sunucu ne satıldığını, kimin kiminle çalıştığını bilmez.
+// İş vitrini ve anlaşmalar. Vitrin yalnızca takipçilere ve seçilen gruplara gider; sunucu ne satıldığını, kimin kiminle çalıştığını bilmez.
 // Para uygulamadan geçmez: ödeme taraflar arasında yapılır, burada yalnızca iki tarafta da duran kaydı tutulur.
 import { type Card, type Keys, type Message, b64, bare, newId, signDetached, unb64, utf8, verifyDetached } from "./crypto";
+import { fans } from "./follow";
 import { memberOf, nameIn } from "./groups";
-import { type ImageRef, MAX_TEXT, type State, cardOf, clean, compose, friends, get, imageFrom, live, queue, tick, tomb, unqueue } from "./state";
+import { type ImageRef, MAX_TEXT, type State, cardOf, clean, compose, get, imageFrom, live, queue, tick, tomb, unqueue } from "./state";
 
 export const MAX_TITLE = 80;
 export const MAX_WORK = 1000;
@@ -33,7 +34,8 @@ export interface Job {
   /** Kaç günde teslim; 0: konuşulur. */
   days: number;
   img?: ImageRef;
-  friends: boolean;
+  /** Bütün takipçiler görür. */
+  fans: boolean;
   groups: string[];
   refs: Ref[];
   /** Yalnızca kendi işlerimizde: kime hangi hali gitti. */
@@ -47,7 +49,7 @@ export interface Order {
   title: string;
   peer: string;
   name: string;
-  /** Arkadaşlık ya da ortak grup biterse de iş tamamlanabilsin diye. */
+  /** Takip ya da ortak grup biterse de iş tamamlanabilsin diye. */
   card: Card;
   selling: boolean;
 }
@@ -89,9 +91,9 @@ const ANSWERS: Partial<Record<StepKind, StepKind>> = { yes: "offer", no: "offer"
 
 /* ---------- Vitrin ---------- */
 
-/** Başkasının işini görebiliyor muyuz: arkadaşıysak ya da işin gösterildiği ortak bir grubumuz varsa. */
+/** Başkasının işini görebiliyor muyuz: onu takip ediyorsak ya da işin gösterildiği ortak bir grubumuz varsa. */
 export const canSee = (s: State, j: Job) =>
-  (j.friends && get(s.contacts, j.from)?.status === "active") || j.groups.some((g) => memberOf(s, g, j.from));
+  (j.fans && get(s.contacts, j.from)?.follow === "on") || j.groups.some((g) => memberOf(s, g, j.from));
 export const ownJobs = (s: State) => live(s.jobs).filter(([, j]) => j.sent).sort((a, b) => b[1].ts - a[1].ts);
 export const shelf = (s: State) => live(s.jobs).filter(([, j]) => !j.sent && canSee(s, j)).sort((a, b) => b[1].ts - a[1].ts);
 
@@ -107,16 +109,16 @@ function refFrom(v: any, seller: string, by = v?.by): Ref | undefined {
 const shownRefs = (s: State) =>
   live(s.steps).filter(([, x]) => x.shown && x.ref).sort((a, b) => b[1].ts - a[1].ts).slice(0, MAX_REFS).map(([, x]) => x.ref!);
 
-export type JobDraft = Pick<Job, "title" | "text" | "price" | "days" | "img" | "friends" | "groups">;
+export type JobDraft = Pick<Job, "title" | "text" | "price" | "days" | "img" | "fans" | "groups">;
 export function saveJob(s: State, k: Keys, o: JobDraft, id = newId()): string {
   const old = get(s.jobs, id);
   const [title, text, price] = [compose(o.title, MAX_TITLE), compose(o.text, MAX_WORK), compose(o.price, MAX_PRICE)];
   if (!title || !price) throw new Error("İşe bir ad ve ücret yaz.");
-  if (!o.friends && !o.groups.length) throw new Error("Kimlerin göreceğini seç.");
+  if (!o.fans && !o.groups.length) throw new Error("Kimlerin göreceğini seç.");
   if (!old && ownJobs(s).length >= MAX_JOBS) throw new Error(`Vitrine en çok ${MAX_JOBS} iş konabilir.`);
   const u = tick();
   s.jobs[id] = {
-    u, from: k.id, ts: old?.ts ?? u, rev: (old?.rev ?? 0) + 1, title, text, price, days: o.days, img: o.img, friends: o.friends, groups: o.groups, refs: shownRefs(s), sent: old?.sent ?? {},
+    u, from: k.id, ts: old?.ts ?? u, rev: (old?.rev ?? 0) + 1, title, text, price, days: o.days, img: o.img, fans: o.fans, groups: o.groups, refs: shownRefs(s), sent: old?.sent ?? {},
   };
   return id;
 }
@@ -145,14 +147,14 @@ function leaveShelf(s: State, id: string, group: string, now: number) {
 /** İşi görmesi gerekenler ve onu hangi ortak gruplardan gördükleri. */
 function reach(s: State, k: Keys, j: Job) {
   const out = new Map<string, string[]>();
-  if (j.friends) for (const [id] of friends(s)) out.set(id, []);
+  if (j.fans) for (const [id] of fans(s)) out.set(id, []);
   for (const g of j.groups)
     for (const m of memberOf(s, g, k.id)?.members ?? []) if (m.sign !== k.id && !get(s.blocked, m.sign)) out.set(m.sign, [...(out.get(m.sign) ?? []), g]);
   return out;
 }
 
 const slotOf = (id: string, person: string) => `${id}.${person}`;
-const asFriend = (s: State, j: Job, p: string) => j.friends && get(s.contacts, p)?.status === "active";
+const asFan = (s: State, j: Job, p: string) => j.fans && get(s.contacts, p)?.fan === "on";
 
 /** Kişiye giden iş bilgisi (bkz. state.ts `fill`). Yalnızca kendisinin de üyesi olduğu gruplar söylenir. */
 export function jobFor(s: State, k: Keys, id: string, person: string) {
@@ -160,17 +162,17 @@ export function jobFor(s: State, k: Keys, id: string, person: string) {
   const groups = j?.sent && reach(s, k, j).get(person);
   if (!j || !groups) return undefined;
   const { rev, title, text, price, days, refs } = j;
-  return { j: id, rev, title, text, price, days, img: imageFrom(j.img), friends: asFriend(s, j, person), groups, refs };
+  return { j: id, rev, title, text, price, days, img: imageFrom(j.img), fans: asFan(s, j, person), groups, refs };
 }
 
-/** Vitrinin son halini ulaşmamış olanlara yollar. Her kayıttan önce çalışır; yeni arkadaş ve üyelere de böyle gider. */
+/** Vitrinin son halini ulaşmamış olanlara yollar. Her kayıttan önce çalışır; yeni takipçi ve üyelere de böyle gider. */
 export function spread(s: State, k: Keys) {
   for (const [id, j] of ownJobs(s)) {
     const to = reach(s, k, j);
     const sent: Record<string, string> = {};
     let changed = false;
     for (const [p, groups] of to) {
-      sent[p] = [j.rev, asFriend(s, j, p), ...groups].join();
+      sent[p] = [j.rev, asFan(s, j, p), ...groups].join();
       if (sent[p] === j.sent![p]) continue;
       changed = true;
       queue(s, cardOf(s, p)!, "job", { j: id }, newId(), slotOf(id, p));
@@ -217,10 +219,10 @@ export function dealOf(s: State, order: string): Deal {
 /** Sıra bizde mi. */
 export const myTurn = (o: Order, d: Deal) => (o.selling ? d.stage === "asked" || d.stage === "working" || !!d.paid : d.stage === "offered" || d.stage === "given");
 export const isOpen = (d: Deal) => d.stage !== "done" && d.stage !== "ended";
-export const news = (s: State, order: string) =>
+export const freshSteps = (s: State, order: string) =>
   live(s.steps).filter(([, x]) => x.order === order && !x.mine && x.u > (s.reads[order]?.u ?? 0)).length;
 /** Karşı taraftan yeni bir şey gelen işler. */
-export const waitingOrders = (s: State) => live(s.orders).filter(([id]) => news(s, id) > 0).length;
+export const waitingOrders = (s: State) => live(s.orders).filter(([id]) => freshSteps(s, id) > 0).length;
 
 const nameFor = (s: State, person: string) =>
   get(s.contacts, person)?.name || live(s.groups).map(([g]) => nameIn(s, g, person)).find(Boolean) || "İsimsiz";
@@ -314,7 +316,7 @@ export function applyJob(s: State, k: Keys, m: Message, now: number): boolean {
     const groups = Array.isArray(b.groups) ? b.groups.filter((g: unknown) => typeof g === "string" && ID.test(g)).slice(0, 50) : [];
     const job: Job = {
       u: Math.max(now, (old?.u ?? 0) + 1), from, ts: old?.ts ?? ts, rev: b.rev, title, price, text: clean(b.text, MAX_WORK),
-      days: Number.isInteger(b.days) && b.days >= 0 && b.days <= 365 ? b.days : 0, img: imageFrom(b.img), friends: b.friends === true, groups,
+      days: Number.isInteger(b.days) && b.days >= 0 && b.days <= 365 ? b.days : 0, img: imageFrom(b.img), fans: b.fans === true, groups,
       refs: (Array.isArray(b.refs) ? b.refs.slice(0, MAX_REFS) : []).map((r: unknown) => refFrom(r, from)).filter(Boolean) as Ref[],
     };
     const count = live(s.jobs).filter(([id, j]) => j.from === from && id !== b.j).length;

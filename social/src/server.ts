@@ -3,7 +3,7 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { Database } from "bun:sqlite";
-import { type Config, contactUrl } from "./config";
+import { type Config, MAX_TALKS, contactUrl } from "./config";
 import { netsFromEnv, nodeRequest } from "./nodes";
 import { isPushService, makePusher, newPushKey } from "./push";
 import { BOX_KEY, authMessage, b64, fromUtf8, isCard, lock, newId, normalizePhone, random, sha256, unb64, unlock, utf8, verifyDetached } from "./crypto";
@@ -17,6 +17,13 @@ const MAX_ENVELOPE = 80 * 1024;
 const MAX_VAULT = 32 * 1024 * 1024 + 64;
 const MAX_BLOB = 1024 * 1024 + 64;
 const MAX_INBOX_BYTES = 32 * 1024 * 1024;
+/** Bağlantıyı bulan yabancılar kutuyu doldurup arkadaşların mesajını engelleyemesin. */
+const MAX_DOOR_BYTES = 4 * 1024 * 1024;
+const MAX_PAGE = 1536 * 1024;
+const MAX_SAY = 8 * 1024;
+/** Bir yorum kutusundaki yorum ve beğeni sınırı. */
+const MAX_SAYS = 1000;
+const MAX_LIKES = 20_000;
 const MAX_BLOB_BYTES = Number(process.env.MAX_BLOB_BYTES ?? 5 * 1024 ** 3);
 const SKEW = 5 * 60_000;
 const CODE_TTL = 5 * 60_000;
@@ -31,7 +38,11 @@ const RING_DELAY = 8000;
 /** Kutusuna bakmayan kişiye bu süre içinde ikinci bildirim gitmez. */
 const RING_EVERY = 10 * 60_000;
 const MAX_DEVICES = 10;
-const SCHEMA = 3;
+const SCHEMA = 4;
+/** Teslim izninin türü: arkadaşınki, zili çalan, bağlantılarda duran. */
+const MAIN = 0;
+const BELL = 1;
+const DOOR = 2;
 
 export type SendSms = (phone: string, text: string) => Promise<void> | void;
 
@@ -81,21 +92,28 @@ export interface ServerOptions {
 export async function startServer(o: ServerOptions = {}) {
   const db = new Database(o.db ?? ":memory:", { create: true, strict: true });
   const { user_version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
-  if (user_version !== SCHEMA && db.query("SELECT 1 FROM sqlite_master").get())
-    throw new Error("Veritabanı eski bir deneme sürümünden kalma. Dosyayı sil ya da DB ile başka bir ad ver.");
+  if (user_version !== SCHEMA && db.query("SELECT 1 FROM sqlite_master").get()) {
+    if (user_version !== 3) throw new Error("Veritabanı eski bir deneme sürümünden kalma. Dosyayı sil ya da DB ile başka bir ad ver.");
+    db.exec("ALTER TABLE token RENAME COLUMN bell TO kind; ALTER TABLE envelope ADD COLUMN door INTEGER NOT NULL DEFAULT 0;");
+  }
   db.exec(`
     PRAGMA user_version = ${SCHEMA};
     PRAGMA journal_mode = WAL;
     PRAGMA secure_delete = ON;
     CREATE TABLE IF NOT EXISTS mailbox (id TEXT PRIMARY KEY, day INTEGER NOT NULL, key BLOB);
-    CREATE TABLE IF NOT EXISTS token (mb TEXT NOT NULL, hash TEXT NOT NULL, exp INTEGER, bell INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (mb, hash));
+    CREATE TABLE IF NOT EXISTS token (mb TEXT NOT NULL, hash TEXT NOT NULL, exp INTEGER, kind INTEGER NOT NULL DEFAULT ${MAIN}, PRIMARY KEY (mb, hash));
     CREATE TABLE IF NOT EXISTS vault (mb TEXT PRIMARY KEY, version INTEGER NOT NULL, data BLOB NOT NULL);
-    CREATE TABLE IF NOT EXISTS envelope (id INTEGER PRIMARY KEY AUTOINCREMENT, mb TEXT NOT NULL, day INTEGER NOT NULL, data BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS envelope (id INTEGER PRIMARY KEY AUTOINCREMENT, mb TEXT NOT NULL, day INTEGER NOT NULL, data BLOB NOT NULL, door INTEGER NOT NULL DEFAULT 0);
     CREATE INDEX IF NOT EXISTS envelope_mb ON envelope (mb, id);
     CREATE TABLE IF NOT EXISTS blob (id TEXT PRIMARY KEY, exp INTEGER NOT NULL, del TEXT NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS phone (hash TEXT PRIMARY KEY, mb TEXT NOT NULL UNIQUE, backup TEXT NOT NULL, card TEXT);
     CREATE TABLE IF NOT EXISTS locker (id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS push (id TEXT PRIMARY KEY, mb TEXT NOT NULL, data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS page (id TEXT PRIMARY KEY, day INTEGER NOT NULL, rev INTEGER NOT NULL, pass TEXT NOT NULL, data BLOB);
+    CREATE TABLE IF NOT EXISTS talk (id TEXT PRIMARY KEY, page TEXT NOT NULL, exp INTEGER NOT NULL, closed INTEGER NOT NULL, v INTEGER NOT NULL DEFAULT 1);
+    CREATE INDEX IF NOT EXISTS talk_page ON talk (page);
+    CREATE TABLE IF NOT EXISTS say (n INTEGER PRIMARY KEY AUTOINCREMENT, talk TEXT NOT NULL, id TEXT NOT NULL, del TEXT NOT NULL, data BLOB, UNIQUE (talk, id));
+    CREATE TABLE IF NOT EXISTS likes (talk TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (talk, id)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `);
   db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('pepper', ?)").run(b64(random(32)));
@@ -147,6 +165,9 @@ export async function startServer(o: ServerOptions = {}) {
     db.query("DELETE FROM blob WHERE exp < ?").run(d);
     db.query("DELETE FROM token WHERE exp < ?").run(d);
     db.query("DELETE FROM locker WHERE day < ?").run(d - LOCKER_DAYS);
+    // İşletenin kaldırdığı sayfanın izi (data NULL) kalır; aynı adrese yeniden konamasın.
+    for (const { id } of db.query<{ id: string }, [number]>("SELECT id FROM page WHERE day < ? AND data IS NOT NULL").all(d - IDLE_DAYS)) dropPage(id);
+    for (const { id } of db.query<{ id: string }, [number]>("SELECT id FROM talk WHERE exp < ?").all(d)) dropTalk(id);
     for (const { id } of db.query<{ id: string }, [number]>("SELECT id FROM mailbox WHERE day < ?").all(d - IDLE_DAYS)) drop(id);
   });
   const drop = (id: string) => {
@@ -156,6 +177,15 @@ export async function startServer(o: ServerOptions = {}) {
     db.query("DELETE FROM token WHERE mb = ?").run(id);
     db.query("DELETE FROM push WHERE mb = ?").run(id);
     db.query("DELETE FROM mailbox WHERE id = ?").run(id);
+  };
+  const dropTalk = (id: string) => {
+    db.query("DELETE FROM say WHERE talk = ?").run(id);
+    db.query("DELETE FROM likes WHERE talk = ?").run(id);
+    db.query("DELETE FROM talk WHERE id = ?").run(id);
+  };
+  const dropPage = (id: string) => {
+    for (const t of db.query<{ id: string }, [string]>("SELECT id FROM talk WHERE page = ?").all(id)) dropTalk(t.id);
+    db.query("DELETE FROM page WHERE id = ? AND data IS NOT NULL").run(id);
   };
   sweep();
 
@@ -198,6 +228,19 @@ export async function startServer(o: ServerOptions = {}) {
     } catch {}
     throw new HttpError(400, "Geçersiz istek.");
   };
+  const hashOf = (secret: string | null) => b64(sha256(utf8(secret ?? "")));
+  const isHash = (v: unknown): v is string => typeof v === "string" && /^[\w-]{43}$/.test(v);
+  const isId = (v: unknown): v is string => typeof v === "string" && /^[\w-]{22}$/.test(v);
+  /** Görsel, sayfa ve yorumların ortak alanı. Her eklemede bütün tablo taranmasın diye üstüne eklenir, sınıra gelince yeniden ölçülür. */
+  const measure = () => db.query<{ n: number }, []>(
+    "SELECT (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM blob) + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM page) + (SELECT COALESCE(SUM(LENGTH(data)), 0) FROM say) n",
+  ).get()!.n;
+  let used = measure();
+  const makeRoom = (bytes: number) => {
+    if (used + bytes > MAX_BLOB_BYTES) used = measure();
+    if (used + bytes > MAX_BLOB_BYTES) throw new HttpError(507, "Sunucunun alanı dolu.");
+    used += bytes;
+  };
   const phoneOf = (v: unknown) => {
     try {
       return normalizePhone(String(v));
@@ -230,24 +273,36 @@ export async function startServer(o: ServerOptions = {}) {
     if (!db.query("UPDATE mailbox SET day = ? WHERE id = ?").run(today(), id).changes) throw new HttpError(404, "Hesap bulunamadı.");
   };
 
+  /** Paylaşımın yorum kutusu. Geçiş, ait olduğu profil sayfasınınkiyle tutmalıdır; böylece çıkarılan takipçiye hepsi birden kapanır. */
+  const talkOf = (req: Request, id: string) => {
+    const t = db.query<{ page: string; closed: number; v: number; pass: string | null }, [string, number]>(
+      "SELECT t.page, t.closed, t.v, p.pass FROM talk t LEFT JOIN page p ON p.id = t.page WHERE t.id = ? AND t.exp >= ?",
+    ).get(id, today());
+    if (!t) throw new HttpError(404, "Bu paylaşım artık yok.");
+    if (t.pass !== hashOf(req.headers.get("x-pass"))) throw new HttpError(403, "Bu paylaşım sana kapalı.");
+    return t;
+  };
+  const touch = (talk: string) => db.query("UPDATE talk SET v = v + 1 WHERE id = ?").run(talk);
+
   const api = async (req: Request, path: string, ip: string): Promise<Response> => {
-    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|net|key))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
+    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|net|key|page|talk))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
     const id = path.split("/")[3] ?? "";
     throttle(req, ip, route === "POST /api/blob" ? 10 : 1);
 
     switch (route) {
       /* --- Kimliksiz uçlar: kim olduğu bilinmeden çalışır --- */
       case "POST /api/send/:id": {
-        const hash = b64(sha256(utf8(req.headers.get("x-token") ?? "")));
         if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(id)) throw new HttpError(404, "Alıcı bulunamadı.");
-        const token = db.query<{ bell: number }, [string, string, number]>("SELECT bell FROM token WHERE mb = ? AND hash = ? AND (exp IS NULL OR exp >= ?)").get(id, hash, today());
+        const token = db.query<{ kind: number }, [string, string, number]>("SELECT kind FROM token WHERE mb = ? AND hash = ? AND (exp IS NULL OR exp >= ?)")
+          .get(id, hashOf(req.headers.get("x-token")), today());
         if (!token) throw new HttpError(403, "Bu kişiye teslim izni yok.");
         const data = await readBody(req, MAX_ENVELOPE);
         if (data.length < 1024) throw new HttpError(400, "Geçersiz zarf.");
-        const used = db.query<{ n: number }, [string]>("SELECT COALESCE(SUM(LENGTH(data)), 0) n FROM envelope WHERE mb = ?").get(id)!.n;
-        if (used + data.length > MAX_INBOX_BYTES) throw new HttpError(507, "Alıcının kutusu dolu.");
-        db.query("INSERT INTO envelope (mb, day, data) VALUES (?, ?, ?)").run(id, today(), data);
-        if (token.bell) ringSoon(id);
+        const door = Number(token.kind === DOOR);
+        const waiting = db.query<{ n: number }, [string, number]>("SELECT COALESCE(SUM(LENGTH(data)), 0) n FROM envelope WHERE mb = ? AND door = ?").get(id, door)!.n;
+        if (waiting + data.length > (door ? MAX_DOOR_BYTES : MAX_INBOX_BYTES)) throw new HttpError(507, "Alıcının kutusu dolu.");
+        db.query("INSERT INTO envelope (mb, day, data, door) VALUES (?, ?, ?, ?)").run(id, today(), data, door);
+        if (token.kind === BELL) ringSoon(id);
         return Response.json({ ok: true });
       }
       case "GET /api/key/:id": {
@@ -260,8 +315,7 @@ export async function startServer(o: ServerOptions = {}) {
         const del = req.headers.get("x-delete-hash") ?? "";
         if (!Number.isInteger(days) || days < 0 || days > 3650 || !/^[\w-]{43}$/.test(del)) throw new HttpError(400, "Geçersiz istek.");
         const data = await readBody(req, MAX_BLOB);
-        const used = db.query<{ n: number }, []>("SELECT COALESCE(SUM(LENGTH(data)), 0) n FROM blob").get()!.n;
-        if (used + data.length > MAX_BLOB_BYTES) throw new HttpError(507, "Sunucunun görsel alanı dolu.");
+        makeRoom(data.length);
         const blob = newId();
         db.query("INSERT INTO blob (id, exp, del, data) VALUES (?, ?, ?, ?)").run(blob, days ? today() + days : NEVER, del, data);
         return Response.json({ id: blob });
@@ -272,15 +326,75 @@ export async function startServer(o: ServerOptions = {}) {
         return new Response(row.data as BodyInit, { headers: { "content-type": "application/octet-stream" } });
       }
       case "DELETE /api/blob/:id":
-        db.query("DELETE FROM blob WHERE id = ? AND del = ?").run(id, b64(sha256(utf8(req.headers.get("x-delete") ?? ""))));
+        db.query("DELETE FROM blob WHERE id = ? AND del = ?").run(id, hashOf(req.headers.get("x-delete")));
         return Response.json({ ok: true });
 
       case "PUT /api/blob/:id": {
         const days = Number(req.headers.get("x-days"));
         if (!Number.isInteger(days) || days < 0 || days > 3650) throw new HttpError(400, "Geçersiz istek.");
         const { changes } = db.query("UPDATE blob SET exp = ? WHERE id = ? AND del = ?")
-          .run(days ? today() + days : NEVER, id, b64(sha256(utf8(req.headers.get("x-delete") ?? ""))));
+          .run(days ? today() + days : NEVER, id, hashOf(req.headers.get("x-delete")));
         if (!changes) throw new HttpError(404, "Görsel artık yok.");
+        return Response.json({ ok: true });
+      }
+
+      /* --- Profil sayfası, beğeni ve yorum: geçişi bilen herkes, kim olduğunu söylemeden --- */
+      case "GET /api/page/:id": {
+        const row = db.query<{ pass: string; data: Uint8Array | null }, [string]>("SELECT pass, data FROM page WHERE id = ?").get(id);
+        if (!row?.data) throw new HttpError(404, "Bu profil artık yok.");
+        if (row.pass !== hashOf(req.headers.get("x-pass"))) throw new HttpError(403, "Bu profil sana kapalı.");
+        return new Response(row.data as BodyInit, { headers: { "content-type": "application/octet-stream" } });
+      }
+      case "GET /api/talk/:id": {
+        const { v, closed } = talkOf(req, id);
+        if (Number(req.headers.get("x-v")) === v) return Response.json({ v });
+        const tail = Math.min(Math.max(Math.trunc(Number(req.headers.get("x-tail") ?? MAX_SAYS)) || 0, 0), MAX_SAYS);
+        const says = db.query<{ id: string; data: Uint8Array }, [string, number]>("SELECT id, data FROM say WHERE talk = ? AND data IS NOT NULL ORDER BY n DESC LIMIT ?").all(id, tail);
+        const count = (sql: string, ...args: string[]) => db.query<{ n: number }, string[]>(sql).get(...args)!.n;
+        return Response.json({
+          v, closed: closed === 1,
+          likes: count("SELECT COUNT(*) n FROM likes WHERE talk = ?", id),
+          liked: count("SELECT COUNT(*) n FROM likes WHERE talk = ? AND id = ?", id, req.headers.get("x-like") ?? "") > 0,
+          count: count("SELECT COUNT(*) n FROM say WHERE talk = ? AND data IS NOT NULL", id),
+          says: says.reverse().map((r) => ({ id: r.id, d: b64(r.data) })),
+        });
+      }
+      case "POST /api/talk/:id": {
+        const { closed } = talkOf(req, id);
+        const [say, del] = [req.headers.get("x-id"), req.headers.get("x-delete-hash")];
+        const data = await readBody(req, MAX_SAY);
+        if (!isId(say) || !isHash(del) || data.length < 100) throw new HttpError(400, "Geçersiz istek.");
+        if (closed) throw new HttpError(403, "Bu paylaşım yoruma kapalı.");
+        if (db.query<{ n: number }, [string]>("SELECT COUNT(*) n FROM say WHERE talk = ?").get(id)!.n >= MAX_SAYS) throw new HttpError(507, "Bu paylaşım yorum sınırına ulaştı.");
+        makeRoom(data.length);
+        // Silinen yorumun yeri boş kalır; aynı yorum başkası eliyle geri konamaz.
+        if (!db.query("INSERT OR IGNORE INTO say (talk, id, del, data) VALUES (?, ?, ?, ?)").run(id, say, del, data).changes) throw new HttpError(409, "Bu yorum zaten var.");
+        touch(id);
+        return Response.json({ ok: true });
+      }
+      /* Beğeni yalnızca bir işarettir; kimin koyduğunu ne sunucu ne öbür takipçiler bilir. Aynı kişi ikinci kez koyamaz. */
+      case "PUT /api/talk/:id": {
+        talkOf(req, id);
+        const like = req.headers.get("x-like");
+        if (!isHash(like)) throw new HttpError(400, "Geçersiz istek.");
+        if (db.query<{ n: number }, [string]>("SELECT COUNT(*) n FROM likes WHERE talk = ?").get(id)!.n >= MAX_LIKES) throw new HttpError(507, "Bu paylaşım beğeni sınırına ulaştı.");
+        if (db.query("INSERT OR IGNORE INTO likes (talk, id) VALUES (?, ?)").run(id, like).changes) touch(id);
+        return Response.json({ ok: true });
+      }
+      // Geri alma kodu yeter; takipten çıkan da beğenisini ve yorumunu silebilir.
+      case "DELETE /api/talk/:id":
+        if (db.query("DELETE FROM likes WHERE talk = ? AND id = ?").run(id, hashOf(req.headers.get("x-delete"))).changes) touch(id);
+        return Response.json({ ok: true });
+      /* Yorumu yazan koduyla, paylaşan imzasıyla siler. */
+      case "POST /api/unsay": {
+        const body = await readBody(req, 1024);
+        const { talk, id: say, del } = json(body);
+        if (!isId(talk) || !isId(say)) throw new HttpError(400, "Geçersiz istek.");
+        const { changes } = typeof del === "string"
+          ? db.query("UPDATE say SET data = NULL WHERE talk = ? AND id = ? AND del = ?").run(talk, say, hashOf(del))
+          : db.query("UPDATE say SET data = NULL WHERE talk = ? AND id = ? AND talk IN (SELECT id FROM talk WHERE page = ?)").run(talk, say, auth(req, path, body));
+        if (!changes) throw new HttpError(404, "Bu yorum artık yok.");
+        touch(talk);
         return Response.json({ ok: true });
       }
 
@@ -360,6 +474,40 @@ export async function startServer(o: ServerOptions = {}) {
         db.query("DELETE FROM phone WHERE mb = ?").run(auth(req, path, new Uint8Array()));
         return Response.json({ ok: true });
 
+      /* --- Profil sayfasının sahibi: sayfanın kendi anahtarıyla imzalar. Hangi hesaba ait olduğu bilinmez. --- */
+      case "PUT /api/page": {
+        const body = await readBody(req, MAX_PAGE);
+        const page = auth(req, path, body);
+        const { rev, pass, data, talks } = json(body);
+        const isTalk = (t: unknown) => Array.isArray(t) && isId(t[0]) && Number.isInteger(t[1]) && t[1] >= 0 && (t[2] === 0 || t[2] === 1);
+        if (!Number.isInteger(rev) || !isHash(pass) || typeof data !== "string" || !/^[\w-]{100,}$/.test(data) || !Array.isArray(talks) || talks.length > MAX_TALKS || !talks.every(isTalk))
+          throw new HttpError(400, "Geçersiz istek.");
+        const old = db.query<{ rev: number; gone: number }, [string]>("SELECT rev, data IS NULL gone FROM page WHERE id = ?").get(page);
+        if (old?.gone) throw new HttpError(403, "Profil sayfan kurallara aykırı bulunduğu için kaldırıldı.");
+        // Geride kalmış bir cihaz yeni sayfanın üstüne eskisini yazmasın.
+        if (old && old.rev > (rev as number)) throw new HttpError(409, "Profil başka bir cihazda değişti.");
+        if (!old) throttle(req, ip, 30);
+        const bytes = unb64(data);
+        makeRoom(bytes.length);
+        db.transaction(() => {
+          db.query("INSERT INTO page (id, day, rev, pass, data) VALUES (?, ?, ?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, rev = excluded.rev, pass = excluded.pass, data = excluded.data")
+            .run(page, today(), rev as number, pass, bytes);
+          // Yorum kutuları sayfadaki listeyi izler: silinen paylaşımın yorumları da o anda silinir.
+          const kept = new Set((talks as [string][]).map(([t]) => t));
+          for (const t of db.query<{ id: string }, [string]>("SELECT id FROM talk WHERE page = ?").all(page)) if (!kept.has(t.id)) dropTalk(t.id);
+          for (const [t, exp, closed] of talks as [string, number, number][]) {
+            const now = db.query<{ page: string; exp: number; closed: number }, [string]>("SELECT page, exp, closed FROM talk WHERE id = ?").get(t);
+            const until = exp || NEVER;
+            if (!now) db.query("INSERT INTO talk (id, page, exp, closed) VALUES (?, ?, ?, ?)").run(t, page, until, closed);
+            else if (now.page === page && (now.exp !== until || now.closed !== closed)) db.query("UPDATE talk SET exp = ?, closed = ?, v = v + 1 WHERE id = ?").run(until, closed, t);
+          }
+        })();
+        return Response.json({ ok: true });
+      }
+      case "DELETE /api/page":
+        db.transaction(dropPage)(auth(req, path, new Uint8Array()));
+        return Response.json({ ok: true });
+
       /* --- Cüzdanla giriş: kelimelerden türeyen anahtarla açılan kasa. Hangi hesaba ait olduğu bilinmez. --- */
       case "GET /api/locker": {
         const row = db.query<{ data: Uint8Array }, [number, string]>("UPDATE locker SET day = ? WHERE id = ? RETURNING data").get(today(), auth(req, path, new Uint8Array()));
@@ -421,9 +569,8 @@ export async function startServer(o: ServerOptions = {}) {
       case "PUT /api/mailbox": {
         const body = await readBody(req, 4096);
         const mb = auth(req, path, body);
-        const { tokenHash: hash, bellHash: bell = null, key } = json(body);
-        const isHash = (v: unknown): v is string => typeof v === "string" && /^[\w-]{43}$/.test(v);
-        if (!isHash(hash) || (bell !== null && !isHash(bell)) || typeof key !== "string" || !/^[\w-]+$/.test(key)) throw new HttpError(400, "Geçersiz istek.");
+        const { tokenHash: hash, doorHash: door, bellHash: bell = null, key } = json(body);
+        if (!isHash(hash) || !isHash(door) || (bell !== null && !isHash(bell)) || typeof key !== "string" || !/^[\w-]+$/.test(key)) throw new HttpError(400, "Geçersiz istek.");
         const box = unb64(key);
         if (box.length !== BOX_KEY) throw new HttpError(400, "Geçersiz istek.");
         // Numarasız hesap da açılabilir; toplu üretimi yavaşlatmak için pahalı sayılır.
@@ -431,11 +578,12 @@ export async function startServer(o: ServerOptions = {}) {
         db.transaction(() => {
           db.query("INSERT INTO mailbox (id, day, key) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, key = excluded.key").run(mb, today(), box);
           // Eski anahtar kısa süre daha geçerli kalır: iki arkadaş aynı anda yenilerse birbirine ulaşabilsin.
-          db.query("UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ? AND bell = 0").run(today() + TOKEN_GRACE_DAYS, mb, hash);
+          db.query(`UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ? AND kind = ${MAIN}`).run(today() + TOKEN_GRACE_DAYS, mb, hash);
           db.query("INSERT INTO token (mb, hash, exp) VALUES (?, ?, NULL) ON CONFLICT DO UPDATE SET exp = NULL").run(mb, hash);
-          // Zilin eski anahtarı hemen geçersizdir: çıkarılan arkadaş bildirim gönderemesin.
-          db.query("DELETE FROM token WHERE mb = ? AND bell = 1").run(mb);
-          if (bell) db.query("INSERT INTO token (mb, hash, exp, bell) VALUES (?, ?, NULL, 1)").run(mb, bell);
+          // Zilin ve kapının eskisi hemen geçersizdir: çıkarılan arkadaş bildirim gönderemesin, yenilenen bağlantı çalışmasın.
+          db.query(`DELETE FROM token WHERE mb = ? AND kind <> ${MAIN}`).run(mb);
+          for (const [h, kind] of [[bell, BELL], [door, DOOR]] as const)
+            if (h) db.query("INSERT OR IGNORE INTO token (mb, hash, exp, kind) VALUES (?, ?, NULL, ?)").run(mb, h, kind);
         })();
         return Response.json({ ok: true });
       }

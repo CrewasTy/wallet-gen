@@ -5,8 +5,12 @@ import {
 } from "../src/crypto";
 import * as G from "../src/groups";
 import { startServer } from "../src/server";
+import * as F from "../src/follow";
+import { myPage } from "../src/page";
+import * as P from "../src/posts";
 import * as S from "../src/state";
-import { PASS, dms, settle, texts, world } from "./world";
+import { newsList } from "../src/talk";
+import { PASS, breakUp, dms, settle, texts, world } from "./world";
 
 const { srv, sms, nextPhone, confirm, backupOf, user, invite, befriend, dump } = await world();
 afterAll(() => srv.stop());
@@ -51,29 +55,29 @@ test("arkadaşlık, paylaşım, beğeni, yanıt ve mesaj akışı", async () => 
   const [a, b, c] = [await user("Ada"), await user("Bora"), await user("Cem")];
   await befriend(a, b);
   await befriend(a, c);
-  expect(S.friends(b.state)[0]![1].name).toBe("Ada");
+  expect(F.friends(b.state)[0]![1].name).toBe("Ada");
 
   await a.mutate((s) => S.saveCircle(s, "yakin", "Yakınlar", [b.keys.id]));
-  const id = await a.mutate((s, k) => S.addPost(s, k, { text: "sadece yakınlara", circle: "yakin", days: 7 }));
-  await a.mutate((s, k) => S.addPost(s, k, { text: "herkese", days: 1 }));
+  const id = await a.mutate((s, k) => P.addPost(s, k, { text: "sadece yakınlara", circle: "yakin", days: 7 }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "herkese", days: 1 }));
   await settle(a, b, c);
   expect(texts(b)).toEqual(["herkese", "sadece yakınlara"]);
   expect(texts(c)).toEqual(["herkese"]);
 
-  await b.mutate((s, k) => S.toggleReact(s, k, id));
-  await b.mutate((s) => S.addReply(s, id, a.keys.id, "güzel"));
+  const [post, page] = [S.get(b.state.posts, id)!, b.state.contacts[a.keys.id]!.page!];
+  await b.like(id, post, page);
+  await b.say(id, post, page, "güzel");
   await b.mutate((s) => S.sendDm(s, a.keys.id, "selam"));
   await settle(a, b, c);
-  expect(S.live(a.state.reacts)).toHaveLength(1);
-  expect(S.live(a.state.replies)[0]![1].text).toBe("güzel");
+  expect(await a.talk(id, S.get(a.state.posts, id)!, myPage(a.state, a.keys), 10)).toMatchObject({ likes: 1, liked: false, count: 1, says: [{ name: "Bora", text: "güzel" }] });
+  expect(newsList(a.state).map(([, n]) => [n.t, n.name]).sort()).toEqual([["like", "Bora"], ["say", "Bora"], ["yes", "Bora"], ["yes", "Cem"]]);
   expect(dms(a)).toEqual(["selam"]);
   expect(S.unread(a.state, b.keys.id)).toBe(1);
-  expect(S.live(c.state.replies)).toHaveLength(0);
 
-  await a.mutate((s, k) => S.deletePost(s, k, id, true));
+  await a.mutate((s, k) => P.deletePost(s, k, id));
   await settle(a, b);
   expect(texts(b)).toEqual(["herkese"]);
-  expect(S.live(b.state.replies)).toHaveLength(0);
+  await expect(b.talk(id, post, page, 10)).rejects.toThrow("artık yok");
 });
 
 test("sunucu veritabanında ne içerik ne sosyal kimlik ne isim bulunur", async () => {
@@ -90,19 +94,19 @@ test("çıkarılan kişi bir daha ulaşamaz, kalan arkadaşlar etkilenmez", asyn
   const [a, b, c] = [await user("A"), await user("B"), await user("C")];
   await befriend(a, b);
   await befriend(a, c);
-  await a.mutate((s, k) => S.addPost(s, k, { text: "eski", days: 7 }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "eski", days: 7 }));
   await settle(a, b, c);
   const old = structuredClone(b.state);
-  await a.mutate((s) => S.removeContact(s, b.keys.id));
+  await a.mutate((s) => breakUp(s, b.keys.id));
   await settle(a, b, c);
-  expect(S.friends(b.state)).toHaveLength(0);
+  expect(F.friends(b.state)).toHaveLength(0);
   expect(texts(b)).toEqual([]);
   // Hileli istemci: eski durumu geri yükleyip yine de yazar
   await b.mutate((s) => {
     Object.assign(s, old, { reads: {} });
     S.sendDm(s, a.keys.id, "rahatsız");
     s.contacts = {};
-    S.addByInvite(s, b.keys, old.contacts[a.keys.id]!);
+    F.follow(s, b.keys, old.contacts[a.keys.id]!);
   });
   await c.mutate((s) => S.sendDm(s, a.keys.id, "ben buradayım"));
   await settle(b, c, a);
@@ -111,9 +115,11 @@ test("çıkarılan kişi bir daha ulaşamaz, kalan arkadaşlar etkilenmez", asyn
 });
 
 test("iki arkadaş aynı anda anahtar yenilerse bağlantı kopmaz", async () => {
-  const [a, b] = [await user("A"), await user("B")];
-  await befriend(a, b);
-  await Promise.all([a.mutate(S.rotateToken), b.mutate(S.rotateToken)]);
+  const [a, b, c] = [await user("A"), await user("B"), await user("C")];
+  for (const [x, y] of [[a, b], [c, a], [c, b]] as const) await befriend(x, y);
+  const old = [a, b].map((x) => x.state.token.v);
+  await Promise.all([a, b].map((x) => x.mutate((s) => (F.renewLinks(s), breakUp(s, c.keys.id)))));
+  expect([a, b].map((x) => x.state.token.v)).not.toEqual(old);
   await settle(a, b);
   await a.mutate((s) => S.sendDm(s, b.keys.id, "1"));
   await b.mutate((s) => S.sendDm(s, a.keys.id, "2"));
@@ -129,8 +135,8 @@ test("aynı hesap iki cihazda: eşzamanlı değişiklikler birleşir", async () 
   const a2 = await Client.open(a.phrase, srv.url);
   a2.jitter = 0;
   await Promise.all([
-    a.mutate((s, k) => S.addPost(s, k, { text: "telefon", days: 1 })),
-    a2.mutate((s, k) => S.addPost(s, k, { text: "bilgisayar", days: 1 })),
+    a.mutate((s, k) => P.addPost(s, k, { text: "telefon", days: 1 })),
+    a2.mutate((s, k) => P.addPost(s, k, { text: "bilgisayar", days: 1 })),
   ]);
   await b.mutate((s) => S.sendDm(s, a.keys.id, "ikinize"));
   await settle(b, a, a2, b);
@@ -142,15 +148,15 @@ test("aynı hesap iki cihazda: eşzamanlı değişiklikler birleşir", async () 
 test("davet yenilenince eski davet, reddedilince eski istek işlemez; geri çekilen istek kapanır", async () => {
   const [a, b, c] = [await user("A"), await user("B"), await user("C")];
   const old = decodeInvite(invite(a));
-  await a.mutate(S.rotateToken);
-  await b.mutate((s, k) => S.addByInvite(s, k, old));
+  await a.mutate(F.renewLinks);
+  await b.mutate((s, k) => F.follow(s, k, old));
   await settle(b, a);
   expect(S.live(a.state.contacts)).toHaveLength(0);
 
-  await c.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
+  await c.mutate((s, k) => F.follow(s, k, decodeInvite(invite(a))));
   await settle(c, a);
-  expect(S.get(a.state.contacts, c.keys.id)?.status).toBe("incoming");
-  await c.mutate((s) => S.removeContact(s, a.keys.id));
+  expect(S.get(a.state.contacts, c.keys.id)?.fan).toBe("asked");
+  await c.mutate((s) => breakUp(s, a.keys.id));
   await settle(c, a);
   expect(S.live(a.state.contacts)).toHaveLength(0);
 });
@@ -163,8 +169,8 @@ test("süre: dolan silinir, silinene kadar olan durur, sonradan değişebilir", 
   S.apply(a.state, a.keys, m("post", { text: "bozuk", exp: "yarın" }));
   S.apply(a.state, a.keys, { ...m("post", { text: "eski zarf", exp: 0 }), ts: now - 61 * S.DAY });
   S.apply(a.state, a.keys, m("dm", { text: "x", days: 1 }));
-  const kept = await b.mutate((s, k) => S.addPost(s, k, { text: "kalıcı", days: S.FOREVER }));
-  await b.mutate((s, k) => S.addPost(s, k, { text: "saatlik", days: 1 / 24 }));
+  const kept = await b.mutate((s, k) => P.addPost(s, k, { text: "kalıcı", days: S.FOREVER }));
+  await b.mutate((s, k) => P.addPost(s, k, { text: "saatlik", days: 1 / 24 }));
   await settle(b, a);
   expect(texts(a)).toEqual(["kalıcı", "saatlik"]);
   S.prune(a.state, now + 2 * 3_600_000);
@@ -175,24 +181,28 @@ test("süre: dolan silinir, silinene kadar olan durur, sonradan değişebilir", 
   S.prune(later, now + 5000 * S.DAY);
   expect(S.live(later.posts)).toHaveLength(1);
   // Sonradan süre verilir; yalnızca sahibi değiştirebilir
-  await a.mutate((s, k) => S.setPostDays(s, k, kept, 1));
+  await a.mutate((s, k) => P.setPostDays(s, k, kept, 1));
   expect(a.state.posts[kept]!.exp).toBe(0);
-  await b.mutate((s, k) => S.setPostDays(s, k, kept, 1));
+  await b.mutate((s, k) => P.setPostDays(s, k, kept, 1));
   await settle(b, a);
   expect(a.state.posts[kept]!.exp).toBe(b.state.posts[kept]!.exp);
   expect(a.state.posts[kept]!.exp).toBeGreaterThan(now);
-  // Yalnızca benden sil: arkadaşta kalır
-  await b.mutate((s, k) => S.deletePost(s, k, kept, false));
+  // Alan yalnızca kendinden siler, paylaşan herkesten
+  const copy = structuredClone(a.state.posts[kept]!);
+  await a.mutate((s, k) => P.deletePost(s, k, kept));
+  await settle(a, b);
+  expect([texts(a), texts(b)]).toEqual([[], ["kalıcı", "saatlik"]]);
+  a.state.posts[kept] = copy;
+  await b.mutate((s, k) => P.deletePost(s, k, kept));
   await settle(b, a);
-  expect(texts(b)).not.toContain("kalıcı");
-  expect(texts(a)).toEqual(["kalıcı"]);
+  expect([texts(a), texts(b)]).toEqual([[], ["saatlik"]]);
 });
 
 test("yetki: başkasının paylaşımı silinemez, arkadaş olmayan yazamaz", async () => {
   const [a, b, c] = [await user("A"), await user("B"), await user("C")];
   await befriend(a, b);
   await befriend(a, c);
-  await b.mutate((s, k) => S.addPost(s, k, { text: "b'nin", days: 1 }));
+  await b.mutate((s, k) => P.addPost(s, k, { text: "b'nin", days: 1 }));
   await settle(b, a);
   const id = S.live(a.state.posts)[0]![0];
   const now = Date.now();
@@ -251,7 +261,7 @@ test("görsel şifreli gider gelir; hesap silme her şeyi kaldırır", async () 
   await befriend(a, b);
   const bytes = new Uint8Array(5000).fill(7);
   const img = await a.uploadImage(bytes, 10, 10, 7);
-  await a.mutate((s, k) => S.addPost(s, k, { text: "", days: 7, img }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "", days: 7, img }));
   await settle(a, b);
   const got = S.live(b.state.posts)[0]![1].img!;
   expect(got.del).toBeUndefined();
@@ -259,7 +269,7 @@ test("görsel şifreli gider gelir; hesap silme her şeyi kaldırır", async () 
   await a.deleteAccount();
   await b.sync();
   expect(b.fetchImage(got)).rejects.toThrow();
-  expect(S.friends(b.state)).toHaveLength(0);
+  expect(F.friends(b.state)).toHaveLength(0);
   expect(Client.open(a.phrase, srv.url)).rejects.toThrow("bulunamadı");
 });
 
@@ -305,11 +315,11 @@ test("gizlilik: numarayla bulunma ve numarayı gösterme", async () => {
   const [a, b] = [await user("A"), await user("B")];
   await expect(b.findByPhone(a.state.me.phone)).rejects.toThrow("bulunabilen");
   await a.setPrivacy({ findable: true });
-  await a.mutate(S.rotateToken); // rehberdeki kart yenilenen anahtarı izler
+  await a.mutate(F.renewLinks); // rehberdeki kart yenilenen anahtarı izler
   const card = await b.findByPhone(a.state.me.phone);
-  await b.mutate((s, k) => S.addByInvite(s, k, card));
+  await b.mutate((s, k) => F.follow(s, k, card, { welcome: true }));
   await settle(b, a);
-  await a.mutate((s, k) => S.accept(s, k, b.keys.id));
+  await a.mutate((s, k) => (F.approve(s, b.keys.id), F.follow(s, k, S.cardOf(s, b.keys.id)!)));
   await settle(a, b);
   expect(b.state.contacts[a.keys.id]!.phone).toBeUndefined();
   await a.setPrivacy({ showPhone: true });
@@ -343,7 +353,7 @@ test("gizlilik: son görülme, okundu bilgisi ve istek kapatma", async () => {
   await settle(a, b);
   expect(S.live(b.state.seen)).toHaveLength(0);
 
-  await c.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
+  await c.mutate((s, k) => F.follow(s, k, decodeInvite(invite(a))));
   await settle(c, a);
   expect(S.get(a.state.contacts, c.keys.id)).toBeUndefined();
 });
@@ -351,10 +361,10 @@ test("gizlilik: son görülme, okundu bilgisi ve istek kapatma", async () => {
 test("kasa dolunca en çok yer kaplayanın en eskileri gider; kendi içeriğin ve başkaları kalır", () => {
   const s = S.newState("A");
   const card = { sign: "", box: "b", mb: "m", token: "t" };
-  for (const id of ["gevezeler", "sessiz"]) s.contacts[id] = { ...card, sign: id, u: 1, name: id, status: "active", reqId: "r", epoch: 0, tokenTs: 0, nameTs: 0 };
-  const post = (from: string, ts: number, to?: string[]) => ({ u: ts, from, ts, text: "x".repeat(2000), exp: 0, to });
+  for (const id of ["gevezeler", "sessiz"]) s.contacts[id] = { ...card, sign: id, u: 1, name: id, follow: "on", fan: "on", followTs: 0, fanTs: 0, infoTs: 0 };
+  const post = (from: string, ts: number, mine?: true) => ({ u: ts, from, ts, text: "x".repeat(2000), exp: 0, mine });
   for (let i = 0; i < 50; i++) s.posts[`o${i}`] = post("gevezeler", i + 10);
-  s.posts.mine = post("ben", 0, []);
+  s.posts.mine = post("ben", 0, true);
   s.posts.quiet = post("sessiz", 1);
   expect(S.serialize(s, 60_000).length).toBeLessThanOrEqual(60_000);
   for (const id of ["mine", "quiet", "o49"]) expect(S.get(s.posts, id)).toBeDefined();
@@ -413,18 +423,18 @@ test("ücretsiz grup: arkadaş olmayanlar katılır, paylaşır, yanıtlar; çı
   expect(b.state.groups[id]!.status).toBe("member");
   expect(b.state.groups[id]!.members.map((m) => m.name).sort()).toEqual(["Ada", "Bora", "Cem"]);
 
-  const post = await b.mutate((s, k) => S.addPost(s, k, { text: "gruba", group: id, days: 7 }));
+  const post = await b.mutate((s, k) => P.addPost(s, k, { text: "gruba", group: id, days: 7 }));
   await settle(a, b, c, d);
   expect(texts(c)).toEqual(["gruba"]); // b ile c arkadaş değil
-  await c.mutate((s, k) => S.addGroupReply(s, k, post, "selam"));
-  await c.mutate((s, k) => S.toggleReact(s, k, post));
+  await c.mutate((s, k) => P.addReply(s, k, post, "selam"));
+  await c.mutate((s, k) => P.toggleReact(s, k, post));
   await settle(a, b, c);
   for (const x of [a, b]) {
     expect(S.live(x.state.replies).map(([, r]) => r.text)).toEqual(["selam"]);
     expect(S.live(x.state.reacts)).toHaveLength(1);
   }
   // Teslim anahtarı yenilense de grup çalışır
-  await c.mutate((s) => S.rotateToken(s));
+  await c.mutate((s) => F.renewLinks(s));
   await settle(a, b, c);
   expect(S.cardOf(b.state, c.keys.id)!.token).toBe(c.state.token.v);
   // Ad değişikliği hemen değil, topluca duyurulur
@@ -446,8 +456,8 @@ test("ücretsiz grup: arkadaş olmayanlar katılır, paylaşır, yanıtlar; çı
   expect(texts(c)).toEqual([]);
   // Hileli istemci eski üyelikle yazarsa kimse görmez
   b.state.groups = before;
-  await b.mutate((s, k) => S.addPost(s, k, { text: "sızdım", group: id, days: 7 }));
-  await a.mutate((s, k) => S.addPost(s, k, { text: "yalnızca üyeler", group: id, days: 7 }));
+  await b.mutate((s, k) => P.addPost(s, k, { text: "sızdım", group: id, days: 7 }));
+  await a.mutate((s, k) => P.addPost(s, k, { text: "yalnızca üyeler", group: id, days: 7 }));
   await settle(a, b, c);
   expect(texts(c)).toEqual(["yalnızca üyeler"]);
   expect(texts(b)).not.toContain("yalnızca üyeler");
@@ -460,7 +470,7 @@ test("davetli grup: davet edilen hemen girer, bağlantıyla gelen onay bekler", 
   const [a, b, c, d] = [await user("Ada"), await user("Bora"), await user("Cem"), await user("Dış")];
   await befriend(a, b);
   const id = await make(a, { kind: "invite" });
-  await a.mutate((s, k) => G.inviteToGroup(s, k, id, b.keys.id));
+  await a.mutate((s, k) => G.inviteToGroup(s, id, b.keys.id));
   await ask(c, linkOf(a, id));
   await ask(d, linkOf(a, id));
   await settle(c, d, a, b);

@@ -1,20 +1,23 @@
 // Hesabın tüm durumu: cihazda bellekte, sunucuda yalnızca şifreli kasa olarak durur.
 // Her kayıt "son yazan kazanır" ile birleşir; böylece aynı hesap birden çok cihazda çalışır.
-import { type Group, type Join, type Pref, announceLate, applyGroup, cutTies, infoFor, memberOf, peersOf } from "./groups";
-import { type Job, type Order, type Step, applyJob, canSee, endOrders, jobFor } from "./jobs";
-import { type Card, type Keys, type Message, b64, bare, boxPrint, isCard, isToken, newId, random } from "./crypto";
-import { DEFAULT_LOOK, type Look, ebruOf } from "./look";
-import { cleanLinks, hasSecretWords, plainName } from "./text";
+import { type Card, type Keys, type Message, type PageRef, b64, bare, boxPrint, newId, random, sha256, utf8 } from "./crypto";
+import { applyFollow, friends, isFriend, meFor, tellAll, tellFriends, tellMe } from "./follow";
+import { type Group, type Join, type Pref, announceLate, applyGroup, infoFor, peersOf } from "./groups";
+import { type Job, type Order, type Step, applyJob, canSee, jobFor } from "./jobs";
+import { DEFAULT_LOOK, type Look, ebruFor, ebruOf } from "./look";
+import type { Show } from "./page";
+import { type Post, type React, type Reply, applyPost, expiryBody, postBody } from "./posts";
+import { type News, type Said, applyNote, pruneNews, rings } from "./talk";
+import { cleanLinks, hasSecretWords } from "./text";
 
 export const DAY = 86_400_000;
-const HOUR = 3_600_000;
 /** İçeriğin ömrü, gün olarak. 0: kullanıcı silene kadar durur. */
 export const FOREVER = 0;
 const MAX_DAYS = 3650;
 /** Kasa bu boyutu aşarsa `serialize` yer açar. */
 const MAX_STATE = 30 * 1024 * 1024;
-const validDays = (d: unknown): d is number => typeof d === "number" && d >= 0 && d <= MAX_DAYS;
-const expiry = (from: number, days: number) => (days === FOREVER ? 0 : from + days * DAY);
+export const validDays = (d: unknown): d is number => typeof d === "number" && d >= 0 && d <= MAX_DAYS;
+export const expiry = (from: number, days: number) => (days === FOREVER ? 0 : from + days * DAY);
 const expired = (exp: number, now: number) => exp !== 0 && exp <= now;
 export const validExp = (e: unknown, now: number): e is number =>
   typeof e === "number" && Number.isFinite(e) && e >= 0 && !expired(e, now);
@@ -25,28 +28,44 @@ const TOMB_DAYS = 90;
 const OUTBOX_DAYS = 14;
 /** Gönderilmiş kaydın izi. Öbür cihaz bu sürede eşitlenmezse mesaj bir kez daha gider; alıcı yineleneni yok sayar. */
 const SENT_DAYS = 2;
-/** Yanıt bekleyen arkadaşlık isteği en çok bu kadar birikir. */
-const MAX_REQUESTS = 200;
 /** Sunucu zarfı 30 gün tutar; bundan eskisi ancak yeniden oynatılmış olabilir. */
 const STALE_DAYS = 60;
 
-interface Rec {
+export interface Rec {
   u: number;
   del?: true;
 }
+/** Takip ettiğimiz ya da bizi takip eden kişi. İki yön birbirinden bağımsızdır (bkz. follow.ts). */
 export interface Contact extends Rec, Card {
   name: string;
-  status: "pending" | "incoming" | "active";
-  reqId: string;
-  /** Karşı tarafın saatine göre ilişkinin başladığı an; eski zarfların yeniden oynatılmasını engeller. */
-  epoch: number;
-  tokenTs: number;
-  nameTs: number;
-  /** Yalnızca karşı taraf numarasını arkadaşlarına açtıysa. */
+  photo?: ImageRef;
+  /** Biz onu: isteğimiz yanıt bekliyor ya da takip ediyoruz. */
+  follow?: "asked" | "on";
+  /** O bizi: onayımızı bekliyor ya da takip ediyor. */
+  fan?: "asked" | "on";
+  /** Son takip isteğimiz ve onunki. */
+  reqId?: string;
+  askId?: string;
+  /** Karşı tarafın saatine göre: takibin başladığı, isteğinin yazıldığı ve hakkındaki son bilginin yazıldığı an. Eski zarflar yeniden oynatılamaz. */
+  followTs: number;
+  fanTs: number;
+  infoTs: number;
+  /** Bizim saatimize göre iki yönün son değiştiği an. */
+  followU?: number;
+  fanU?: number;
+  /** Bizi takip etmek isterse onay beklemez. */
+  welcome?: true;
+  /** Yeni takip ettik; son paylaşımları sayfasından alınacak. */
+  fresh?: true;
+  page?: PageRef;
+  /** Profili herkese açık. */
+  open?: true;
+  /** Adının takip listelerinde görünmesine izin veriyor. */
+  show?: true;
+  /** Yalnızca arkadaşsak ve numarasını açtıysa. */
   phone?: string;
   /** Bildirim açtıysa zilinin anahtarı: kişisel bir şey gönderirken teslim anahtarı yerine kullanılır. */
   bell?: string;
-  verified?: boolean;
 }
 export interface Circle extends Rec {
   name: string;
@@ -59,35 +78,6 @@ export interface ImageRef {
   h: number;
   /** Sunucudaki kopyayı silme anahtarı. */
   del?: string;
-}
-export interface Post extends Rec {
-  from: string;
-  ts: number;
-  text: string;
-  exp: number;
-  /** Süreyi son değiştiren mesajın zamanı; eskisi yeniden oynatılıp süreyi uzatamasın. */
-  et?: number;
-  img?: ImageRef;
-  /** Yazı karesinin zemini (bkz. look.ts). Yoksa paylaşanın rengi kullanılır. */
-  bg?: string;
-  /** Yalnızca kendi paylaşımlarımızda. */
-  to?: string[];
-  audience?: string;
-  group?: string;
-}
-export interface Reply extends Rec {
-  post: string;
-  peer: string;
-  mine: boolean;
-  ts: number;
-  text: string;
-  /** Grup yanıtları tüm üyelere açıktır; diğerleri yalnızca iki kişi arasındadır. */
-  group?: string;
-}
-export interface React extends Rec {
-  post: string;
-  from: string;
-  on: boolean;
 }
 export interface Dm extends Rec {
   peer: string;
@@ -120,22 +110,47 @@ export interface Privacy {
   /** Karşılıklıdır: kapalıysa başkalarınınki de görünmez. */
   lastSeen: boolean;
   readReceipts: boolean;
-  /** Yeni arkadaşlık isteği alınsın mı. */
+  /** Yeni takip isteği alınsın mı. */
   requests: boolean;
+  /** Profilim herkese açık mı: bağlantıyı bilen görür, onaysız takip eder. */
+  open: boolean;
+  fans: Show;
+  follows: Show;
+  /** Takip ettiklerimin ve takipçilerimin listelerinde adım görünsün mü. */
+  listed: boolean;
+  /** Yeni paylaşımlarım yeniden paylaşılabilsin mi. */
+  reshare: boolean;
+  comments: boolean;
   lockMinutes: number;
   postDays: number;
   dmDays: number;
 }
 export const DEFAULT_PRIVACY: Privacy = {
   u: 0, findable: false, showPhone: false, lastSeen: false, readReceipts: false, requests: true,
+  open: false, fans: "count", follows: "count", listed: false, reshare: false, comments: true,
   lockMinutes: 10, postDays: 7, dmDays: 30,
 };
+/** Profilimin görünen yüzü; adım `me` içindedir. */
+export interface Face {
+  u: number;
+  bio: string;
+  /** `boya.tohum`, "perde" ya da "photo". */
+  cover: string;
+  back?: ImageRef;
+  photo?: ImageRef;
+}
 
 export interface State {
   v: 1;
   me: { u: number; name: string; phone: string };
   privacy: Privacy;
+  face: Face;
+  /** Ana teslim anahtarı: takip ettiklerimizde ve ortak grup üyelerinde. */
   token: { u: number; v: string };
+  /** Bağlantılarda duran teslim anahtarı; yabancıların bırakabildiği ayrıca sınırlıdır. */
+  door: { u: number; v: string };
+  /** Profil sayfasının anahtarı. */
+  page: { u: number; key: string };
   /** Bildirim açıkken arkadaşlara verilen zil anahtarı. `asked`: önerimiz yanıtlandı, bir daha sorulmaz. */
   bell: { u: number; v: string; asked?: true };
   contacts: Record<string, Contact>;
@@ -143,6 +158,8 @@ export interface State {
   posts: Record<string, Post>;
   replies: Record<string, Reply>;
   reacts: Record<string, React>;
+  news: Record<string, News>;
+  said: Record<string, Said>;
   dms: Record<string, Dm>;
   reads: Record<string, { u: number }>;
   ttl: Record<string, { u: number; days: number }>;
@@ -170,18 +187,21 @@ export interface State {
   steps: Record<string, Step>;
 }
 
-const SINGLES = ["me", "privacy", "locker", "token", "bell", "look"] as const;
+const SINGLES = ["me", "privacy", "face", "locker", "token", "door", "page", "bell", "look"] as const;
 const MAPS = [
-  "contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "blocked", "reports", "prefs", "jobs", "orders", "steps", "outbox",
+  "contacts", "circles", "posts", "replies", "reacts", "news", "said", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "blocked", "reports", "prefs", "jobs", "orders", "steps", "outbox",
 ] as const;
 
 export const newState = (name: string, phone = "", now = Date.now()): State => ({
   v: 1,
   me: { u: now, name, phone },
   privacy: { ...DEFAULT_PRIVACY },
+  face: { u: now, bio: "", cover: ebruFor(newId()) },
   token: { u: now, v: b64(random(16)) },
+  door: { u: now, v: b64(random(16)) },
+  page: { u: now, key: b64(random(32)) },
   bell: { u: now, v: "" },
-  contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {}, groups: {}, joins: {}, peers: {}, paid: {},
+  contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, news: {}, said: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {}, groups: {}, joins: {}, peers: {}, paid: {},
   blocked: {}, reports: {}, prefs: {}, jobs: {}, orders: {}, steps: {},
   locker: { u: now, seed: "" },
   look: { ...DEFAULT_LOOK },
@@ -190,8 +210,33 @@ export const newState = (name: string, phone = "", now = Date.now()): State => (
 /** Eski sürümde kaydedilmiş kasalardaki eksik alanları tamamlar. */
 export const upgrade = (s: State): State => {
   const base = newState(s.me.name, "", 0);
-  return { ...base, ...s, me: { ...base.me, ...s.me }, privacy: { ...base.privacy, ...s.privacy } };
+  const out: State = { ...base, ...s, me: { ...base.me, ...s.me }, privacy: { ...base.privacy, ...s.privacy } };
+  if (!s.door) fromFriends(out);
+  return out;
 };
+/** Arkadaşlıktan takibe geçiş. İki cihaz ayrı ayrı yapsa da aynı sonuca varsın diye anahtarlar eskisinden türer. */
+function fromFriends(s: State) {
+  const from = (what: string) => sha256(utf8(`perde-${what}\n${s.token.v}`));
+  s.door = { u: s.token.u, v: b64(from("door").subarray(0, 16)) };
+  s.page = { u: s.token.u, key: b64(from("page")) };
+  s.face = { u: 0, bio: "", cover: ebruFor(s.token.v) };
+  for (const [id, old] of Object.entries(s.contacts) as [string, any][]) {
+    const { status, epoch = 0, tokenTs = 0, nameTs = 0, verified, ...c } = old;
+    const times = { followTs: epoch, fanTs: epoch, infoTs: Math.max(tokenTs, nameTs) };
+    if (c.del) s.contacts[id] = { ...c, ...times };
+    else
+      s.contacts[id] = {
+        ...c, ...times, askId: c.reqId, followU: c.u, fanU: c.u, follow: status === "active" ? "on" : status === "pending" ? "asked" : undefined,
+        fan: status === "active" ? "on" : status === "incoming" ? "asked" : undefined, welcome: status === "pending" || undefined,
+      };
+    if (verified) s.prefs[id] = { ...s.prefs[id], u: c.u, verified: true };
+    if (status === "active") tellMe(s, id);
+  }
+  for (const p of Object.values(s.posts)) if (p.to) p.mine = true;
+  for (const [id, r] of Object.entries(s.replies)) if (!r.group && !r.del) delete s.replies[id];
+  for (const [id, r] of Object.entries(s.reacts)) if (!r.del && !get(s.posts, r.post)?.group) delete s.reacts[id];
+  for (const j of Object.values(s.jobs) as any[]) if (!j.del) j.fans ??= j.friends;
+}
 
 export const live = <T extends { u: number }>(map: Record<string, T>): [string, T][] =>
   Object.entries(map).filter(([, r]) => !(r as Rec).del);
@@ -203,12 +248,10 @@ export const tomb = (map: Record<string, any>, id: string, now: number, extra = 
   map[id] = { u: Math.max(now, (map[id]?.u ?? 0) + 1), del: true, ...extra };
 };
 
-export const myCard = (s: State, k: Keys): Card => ({
-  sign: k.id,
-  box: boxPrint(k.box.publicKey),
-  mb: b64(k.mailbox.publicKey),
-  token: s.token.v,
-});
+/** Grup üyelerine verdiğimiz kart; ana teslim anahtarını taşır. */
+export const myCard = (s: State, k: Keys): Card => ({ ...myDoor(s, k), token: s.token.v });
+/** Bağlantılarda, rehberde ve açık profilde duran kart. */
+export const myDoor = (s: State, k: Keys): Card => ({ sign: k.id, box: boxPrint(k.box.publicKey), mb: b64(k.mailbox.publicKey), token: s.door.v });
 
 export function merge(a: State, b: State): State {
   const out: any = { v: 1 };
@@ -218,17 +261,30 @@ export function merge(a: State, b: State): State {
     for (const [id, r] of Object.entries(b[m])) if (!res[id] || r.u > res[id].u) res[id] = r;
     out[m] = res;
   }
-  // Bir cihaz kişiyi düzenlerken diğeri yeni anahtar almış olabilir: en yeni teslim anahtarını koru.
-  for (const [id, c] of live((out as State).contacts)) {
-    for (const o of [a.contacts[id], b.contacts[id]])
-      if (o && !o.del && o.tokenTs > c.tokenTs) out.contacts[id] = { ...out.contacts[id], token: o.token, tokenTs: o.tokenTs };
-  }
+  for (const id of Object.keys(out.contacts)) if (a.contacts[id] && b.contacts[id]) out.contacts[id] = mergeContact(a.contacts[id]!, b.contacts[id]!);
   return out;
+}
+
+const FOLLOW = ["follow", "followU", "followTs", "reqId", "welcome", "fresh"] as const;
+const FAN = ["fan", "fanU", "fanTs", "askId"] as const;
+/** Bir cihaz isteği onaylarken öbürü aynı kişiden haber almış olabilir: takip, takipçilik ve kişi bilgisi ayrı ayrı, en yeni hâliyle alınır.
+    Çıkarılan takipçi böylece öbür cihazdaki eski kayıtla geri gelmez. */
+function mergeContact(a: Contact, b: Contact): Contact {
+  const [old, top] = a.u > b.u ? [b, a] : [a, b];
+  if (old.del && top.del) return top;
+  const newer = (at: "followU" | "fanU") => ((old[at] ?? 0) > (top[at] ?? 0) ? old : top);
+  const pick = (from: Contact, keys: readonly (keyof Contact)[]) => Object.fromEntries(keys.map((x) => [x, from[x]]));
+  const info = top.del || (!old.del && old.infoTs > top.infoTs) ? old : top;
+  const out = { ...info, u: top.u, ...pick(newer("followU"), FOLLOW), ...pick(newer("fanU"), FAN) } as Contact;
+  if (out.follow || out.fan) return out;
+  const { followTs, fanTs, infoTs, followU, fanU } = out;
+  return { u: top.u, del: true, followTs, fanTs, infoTs, followU, fanU } as Contact;
 }
 
 /** Süresi dolanları siler. Bir şey değiştiyse true döner. */
 export function prune(s: State, now = Date.now()): boolean {
-  let changed = dropOrphans(s);
+  const orphans = dropOrphans(s);
+  let changed = pruneNews(s, now) || orphans;
   const kill = (map: Record<string, any>, id: string) => {
     tomb(map, id, now);
     changed = true;
@@ -254,14 +310,13 @@ export function prune(s: State, now = Date.now()): boolean {
     böylece mesaj yağdıran biri engellenince geriye yer tutan bir şey kalmaz. */
 export function dropOrphans(s: State): boolean {
   const known = new Map<string, boolean>();
-  const tied = (person: string, group?: string) => {
+  const inside = (group: string, person: string) => {
     const key = `${group}.${person}`;
     let ok = known.get(key);
     if (ok === undefined) {
-      const g = group ? get(s.groups, group) : undefined;
-      const inside = g?.status === "owner" || g?.status === "member";
+      const g = get(s.groups, group);
       // `solo` grupta üye öbür üyeleri görmez; onların önceki paylaşımları durur.
-      ok = !get(s.blocked, person) && (group ? inside && ((g!.solo && g!.status === "member") || g!.members.some((m) => m.sign === person)) : !!get(s.contacts, person));
+      ok = !get(s.blocked, person) && (g?.status === "owner" || g?.status === "member") && ((!!g.solo && g.status === "member") || g.members.some((m) => m.sign === person));
       known.set(key, ok);
     }
     return ok;
@@ -274,15 +329,19 @@ export function dropOrphans(s: State): boolean {
         changed = true;
       }
   };
-  sweep(s.posts, (p) => (p.to && !p.group) || tied(p.from, p.group));
-  sweep(s.dms, (d) => tied(d.peer));
-  sweep(s.replies, (r) => tied(r.peer, r.group));
+  sweep(s.posts, (p) => (p.group ? inside(p.group, p.from) : p.mine || get(s.contacts, p.from)?.follow === "on"));
+  // Biri takibi bırakınca eski yazışma iki tarafta da durur; ikisi de bırakınca silinir.
+  sweep(s.dms, (d) => {
+    const c = get(s.contacts, d.peer);
+    return c?.follow === "on" || c?.fan === "on";
+  });
+  sweep(s.replies, (r) => !!r.group && inside(r.group, r.peer));
   return changed;
 }
 
 /** Yer açmak için vazgeçilebilecek bir parça. */
 interface Piece {
-  /** Kimin yığınında: arkadaş, grup ya da arkadaş olmayan herkes. Silinmiş kayıtların izleri ayrı bir yığındır. */
+  /** Kimin yığınında: tanıdığımız kişi, grup ya da geri kalan herkes. Silinmiş kayıtların izleri ayrı bir yığındır. */
   pile: string;
   /** Aynı yığında önce küçük olanlar gider: 0 içerik, 1 davet, vitrin ve bitmiş iş, 2 süren iş ve bekleyen gönderi. */
   rank: number;
@@ -296,8 +355,9 @@ function pieces(s: State): Piece[] {
   const pileOf = (person: string) => (get(s.contacts, person) ? person : "*");
   const add = (map: Record<string, any>, id: string, pile: string, rank: number, ts: number, extra = 0) =>
     out.push({ pile, rank, ts, size: JSON.stringify(map[id]).length + extra, drop: () => tomb(map, id, now) });
-  for (const [id, p] of live(s.posts)) if (!p.to) add(s.posts, id, p.group ?? pileOf(p.from), 0, p.ts);
+  for (const [id, p] of live(s.posts)) if (!p.mine) add(s.posts, id, p.group ?? pileOf(p.from), 0, p.ts);
   for (const [id, d] of live(s.dms)) if (!d.mine) add(s.dms, id, pileOf(d.peer), 0, d.ts);
+  for (const [id, n] of live(s.news)) add(s.news, id, pileOf(n.from), 0, n.ts);
   for (const [id, r] of live(s.replies)) if (!r.mine) add(s.replies, id, r.group ?? pileOf(r.peer), 0, r.ts);
   const weight = new Map<string, number>();
   const closed = new Set<string>();
@@ -311,7 +371,7 @@ function pieces(s: State): Piece[] {
   for (const [id, j] of live(s.jobs)) if (!j.sent) add(s.jobs, id, pileOf(j.from), 1, j.ts);
   for (const [id, g] of live(s.groups)) if (g.status === "invited" || g.status === "closed") add(s.groups, id, pileOf(g.owner), 1, g.u);
   for (const [id, o] of live(s.outbox)) add(s.outbox, id, pileOf(o.card.sign), 2, o.u);
-  for (const m of ["posts", "dms", "replies", "reacts", "steps", "orders", "jobs", "groups", "joins", "reports", "outbox"] as const)
+  for (const m of ["posts", "dms", "replies", "reacts", "news", "steps", "orders", "jobs", "groups", "joins", "reports", "outbox"] as const)
     for (const [id, r] of Object.entries<Rec>(s[m])) if (r.del) out.push({ pile: "", rank: 0, ts: r.u, size: 60, drop: () => void delete s[m][id] });
   return out;
 }
@@ -358,14 +418,15 @@ export const unqueue = (s: State, slot: string) => {
   if (get(s.outbox, slot)) tomb(s.outbox, slot, tick());
 };
 
-/** Grup ve vitrin bilgisi gönderilirken son haliyle doldurulur: beklerken kutuda yer kaplamaz, eskisi gitmez. Artık gerekmiyorsa undefined. */
+/** Gönderilirken son hâliyle doldurulanlar: beklerken kutuda yer kaplamaz, eskisi gitmez. Artık gerekmiyorsa undefined. */
 export function fill(s: State, k: Keys, { card, msg }: OutItem): OutItem["msg"] | undefined {
-  const { g, j } = msg.b as { g: string; j: string };
-  const b = msg.t === "ginfo" ? infoFor(s, g, card.sign) : msg.t === "job" ? jobFor(s, k, j, card.sign) : msg.b;
+  const { g, j, p, me } = msg.b as { g: string; j: string; p: string; me: string };
+  const b = msg.t === "ginfo" ? infoFor(s, g, card.sign) : msg.t === "job" ? jobFor(s, k, j, card.sign) : msg.t === "me" ? meFor(s, k, me)
+    : msg.t === "post" ? postBody(s, p) : msg.t === "expire" ? expiryBody(s, p) : msg.b;
   return b && { ...msg, b };
 }
 
-/** Kişinin bilinen en yeni teslim bilgisi: arkadaş, ortak grup üyesi ya da birlikte iş yaptığımız biri. */
+/** Kişinin bilinen en yeni teslim bilgisi: tanıdığımız biri, ortak grup üyesi ya da birlikte iş yaptığımız kişi. */
 export function cardOf(s: State, id: string): Card | undefined {
   const c = get(s.contacts, id);
   if (c) return c;
@@ -375,26 +436,19 @@ export function cardOf(s: State, id: string): Card | undefined {
 
 export const setLocker = (s: State, seed: string) => void (s.locker = { u: tick(), seed });
 
-export const friends = (s: State) => live(s.contacts).filter(([, c]) => c.status === "active");
-
-/** Arkadaşlara gösterilen bilgiler. Numara yalnızca izin verildiyse eklenir. */
-const profile = (s: State) => ({ name: s.me.name, phone: s.privacy.showPhone ? s.me.phone : "", bell: s.bell.v });
-const sharedPhone = (v: unknown) => (typeof v === "string" && /^\+[1-9]\d{7,14}$/.test(v) ? v : undefined);
-const sharedBell = (v: unknown) => (isToken(v) ? v : undefined);
-
 /** Bildirimleri açar ya da kapatır; zil anahtarı yalnızca arkadaşlara gider. */
 export function setBell(s: State, on: boolean) {
   s.bell = { u: tick(), v: on ? b64(random(16)) : "", asked: true };
-  broadcast(s, "profile", profile(s));
+  tellFriends(s);
 }
 export const skipBell = (s: State) => void (s.bell = { ...s.bell, u: tick(), asked: true });
 
-/** Zili çalacak kadar kişisel bir şeyse alıcının zil anahtarı: mesaj, yanıt, davet, katılım isteği, iş. Paylaşım ve beğeni çalmaz. */
+/** Zili çalacak kadar kişisel bir şeyse alıcının zil anahtarı: mesaj, yorum, yanıt, davet, katılım isteği, iş. Paylaşım ve beğeni çalmaz. */
 export function bellFor(s: State, { card, msg }: OutItem): string | undefined {
   const c = get(s.contacts, card.sign);
-  if (c?.status !== "active") return;
+  if (!isFriend(c)) return;
   const post = msg.t === "reply" ? get(s.posts, (msg.b as { post: string }).post) : undefined;
-  return ["dm", "ginvite", "gjoin", "gpay", "jask", "jstep"].includes(msg.t) || (post && (!post.group || post.from === card.sign)) ? c.bell : undefined;
+  return ["dm", "ginvite", "gjoin", "gpay", "jask", "jstep"].includes(msg.t) || (msg.t === "note" && rings(msg.b)) || post?.from === card.sign ? c.bell : undefined;
 }
 
 export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
@@ -407,172 +461,14 @@ export function compose(raw: string, max: number): string {
   return text;
 }
 
-/** Aynı adı kullanan başka bir arkadaş varsa döner; taklit hesaplara karşı uyarmak için. */
-export const namesake = (s: State, id: string, name: string) => friends(s).find(([f, c]) => f !== id && plainName(c.name) === plainName(name))?.[1];
-
-export function addByInvite(s: State, k: Keys, card: Card): "requested" | "accepted" {
-  if (card.sign === k.id) throw new Error("Bu senin kendi davet kodun.");
-  const c = get(s.contacts, card.sign);
-  if (c?.status === "active") throw new Error(`${c.name} zaten arkadaşın.`);
-  if (c?.status === "incoming") {
-    accept(s, k, card.sign);
-    return "accepted";
-  }
-  const reqId = queue(s, card, "request", { card: myCard(s, k), name: s.me.name, inv: card.token });
-  s.contacts[card.sign] = {
-    ...card, u: tick(), name: "", status: "pending", reqId,
-    epoch: s.contacts[card.sign]?.epoch ?? 0, tokenTs: 0, nameTs: 0,
-  };
-  return "requested";
-}
-
-export function accept(s: State, k: Keys, id: string) {
-  const c = get(s.contacts, id);
-  if (c?.status !== "incoming") return;
-  s.contacts[id] = { ...c, u: tick(), status: "active" };
-  queue(s, c, "accept", { re: c.reqId, ...profile(s), token: s.token.v });
-}
-
-export const rotateToken = (s: State) => rotate(s);
-function rotate(s: State, except?: string) {
-  s.token = { u: tick(), v: b64(random(16)) };
-  if (s.bell.v) s.bell = { ...s.bell, u: tick(), v: b64(random(16)) };
-  for (const [, c] of live(s.contacts)) if (c.status !== "incoming") queue(s, c, "token", { token: s.token.v, ...(c.status === "active" && { bell: s.bell.v }) });
-  // Çıkarılan kişiyle iş sürüyorsa o iş için ulaşabilsin.
-  const busy = live(s.orders).some(([, o]) => o.peer === except);
-  for (const id of peersOf(s).keys()) if ((id !== except || busy) && !get(s.contacts, id)) queue(s, cardOf(s, id)!, "token", { token: s.token.v });
-}
-
-function forget(s: State, id: string, now: number) {
-  // Ortak grup ya da süren iş varsa arkadaşlık bitse de ona ulaşabilelim.
-  const c = get(s.contacts, id);
-  if (c && c.tokenTs > (s.peers[id]?.u ?? 0) && peersOf(s).has(id)) s.peers[id] = { u: c.tokenTs, token: c.token };
-  tomb(s.contacts, id, now, { epoch: s.contacts[id]?.epoch ?? 0 });
-  for (const [cid, c] of live(s.circles))
-    if (c.members.includes(id)) s.circles[cid] = { ...c, u: now, members: c.members.filter((m) => m !== id) };
-  dropOrphans(s);
-  for (const [rid, r] of live(s.reacts)) if (r.from === id) tomb(s.reacts, rid, now);
-  for (const [oid, o] of live(s.outbox)) if (o.card.sign === id) tomb(s.outbox, oid, now);
-}
-
-/** Arkadaşı çıkarır (ya da isteği reddeder) ve teslim anahtarını yeniler. */
-export function removeContact(s: State, id: string) {
-  const c = get(s.contacts, id);
-  if (!c) return;
-  if (c.status === "active") {
-    // Bizden ona gitmiş paylaşımların kopyaları da silinsin.
-    forget(s, id, tick());
-    queue(s, c, "bye", {});
-    rotate(s, id);
-  } else {
-    forget(s, id, tick());
-    // Geri çekilen istek karşı tarafta da kapansın. Reddedilen isteğin sahibine ise haber verilmez.
-    if (c.status === "pending") queue(s, c, "bye", {});
-  }
-}
-
-/** Çıkarır ve engeller: kurduğu gruplardan ayrılırız, bizimkilerden çıkarılır, ondan gelen hiçbir şey işlenmez. */
-export function block(s: State, k: Keys, id: string, name: string) {
-  if (id === k.id) return;
-  removeContact(s, id);
-  endOrders(s, k, id);
-  cutTies(s, k, id);
-  s.blocked[id] = { u: tick(), name };
-}
-export const unblock = (s: State, id: string) => tomb(s.blocked, id, tick());
-
 export const setLook = (s: State, patch: Partial<Omit<Look, "u">>) => void (s.look = { ...s.look, ...patch, u: tick() });
-
-export function addPost(s: State, k: Keys, o: { text: string; circle?: string; group?: string; days: number; img?: ImageRef; bg?: string }): string {
-  const text = compose(o.text, MAX_POST);
-  if (!text && !o.img) throw new Error("Paylaşım boş olamaz.");
-  const circle = o.circle ? get(s.circles, o.circle) : undefined;
-  // Seçilen çember silinmişse sessizce herkese gitmesin.
-  if (o.circle && !circle) throw new Error("Seçtiğin çember artık yok.");
-  const group = o.group ? memberOf(s, o.group, k.id) : undefined;
-  if (o.group && !group) throw new Error("Bu grubun üyesi değilsin.");
-  if (group?.solo && group.status !== "owner") throw new Error("Bu grupta yalnızca sahibi paylaşır.");
-  const to = group
-    ? group.members.filter((m) => m.sign !== k.id && !get(s.blocked, m.sign)).map((m) => m.sign)
-    : friends(s).filter(([id]) => !circle || circle.members.includes(id)).map(([id]) => id);
-  const id = newId();
-  const ts = tick();
-  if (!validDays(o.days)) throw new Error("Geçersiz süre.");
-  const exp = expiry(ts, o.days);
-  const bg = o.img ? undefined : bgFrom(o.bg);
-  s.posts[id] = { u: ts, from: k.id, ts, text, exp, img: o.img, bg, to, audience: group?.name ?? circle?.name, group: o.group };
-  for (const f of to) queue(s, cardOf(s, f)!, "post", { text, exp, img: imageFrom(o.img), bg, group: o.group }, id);
-  return id;
-}
-
-const tellAudience = (s: State, p: Post, t: string, b: unknown) => {
-  // Gruba sonradan katılanlar eski paylaşımları almaz; yalnızca gönderilenlere haber verilir.
-  for (const f of p.to ?? []) {
-    const c = cardOf(s, f);
-    if (c) queue(s, c, t, b);
-  }
-};
-
-/** Başkasının paylaşımı yalnızca bizden kalkar; kendi paylaşımımız ya da kendi grubumuzdaki, istenirse herkesten. */
-export function deletePost(s: State, k: Keys, id: string, everyone: boolean) {
-  const p = get(s.posts, id);
-  if (!p) return;
-  tomb(s.posts, id, tick());
-  if (everyone && p.from === k.id) tellAudience(s, p, "delete", { id });
-  else if (everyone && p.group && get(s.groups, p.group)?.status === "owner") tellGroup(s, k, p.group, "delete", { id });
-}
-
-/** Paylaşımın kalan ömrünü şu andan başlayarak değiştirir. */
-export function setPostDays(s: State, k: Keys, id: string, days: number) {
-  const p = get(s.posts, id);
-  if (!p || p.from !== k.id || !validDays(days)) return;
-  const u = tick();
-  const exp = expiry(u, days);
-  s.posts[id] = { ...p, u, exp };
-  tellAudience(s, p, "expire", { id, exp });
-}
-
-export function toggleReact(s: State, k: Keys, postId: string) {
-  const p = get(s.posts, postId);
-  const c = p && cardOf(s, p.from);
-  if (!p || (!p.group && !c)) return;
-  const key = `${postId}.${k.id}`;
-  const on = !get(s.reacts, key)?.on;
-  s.reacts[key] = { u: tick(), post: postId, from: k.id, on };
-  if (p.group) tellGroup(s, k, p.group, "react", { post: postId, on });
-  else queue(s, c!, "react", { post: postId, on });
-}
-
-const tellGroup = (s: State, k: Keys, group: string, t: string, b: unknown, id = newId()) => {
-  for (const m of memberOf(s, group, k.id)?.members ?? []) if (m.sign !== k.id && !get(s.blocked, m.sign)) queue(s, cardOf(s, m.sign)!, t, b, id);
-};
-
-export function addGroupReply(s: State, k: Keys, postId: string, raw: string) {
-  const text = compose(raw, MAX_POST);
-  const p = get(s.posts, postId);
-  if (!text || !p?.group || !memberOf(s, p.group, k.id)) return;
-  const id = newId();
-  tellGroup(s, k, p.group, "reply", { post: postId, text }, id);
-  const ts = tick();
-  s.replies[id] = { u: ts, post: postId, peer: k.id, mine: true, ts, text, group: p.group };
-}
-
-/** Yanıtlar yalnızca paylaşan ile yanıtlayan arasındadır. */
-export function addReply(s: State, postId: string, peer: string, raw: string) {
-  const text = compose(raw, MAX_POST);
-  const c = get(s.contacts, peer);
-  if (!text || !c || !get(s.posts, postId)) return;
-  const id = queue(s, c, "reply", { post: postId, text });
-  const ts = tick();
-  s.replies[id] = { u: ts, post: postId, peer, mine: true, ts, text };
-}
 
 export const dmDaysFor = (s: State, peer: string) => s.ttl[peer]?.days ?? s.privacy.dmDays;
 
 export function sendDm(s: State, peer: string, raw: string, img?: ImageRef, once = false) {
   const text = compose(raw, MAX_TEXT);
   const c = get(s.contacts, peer);
-  if ((!text && !img) || c?.status !== "active") return;
+  if ((!text && !img) || !isFriend(c)) return;
   const days = dmDaysFor(s, peer);
   const only = once && img ? { once: true as const } : {};
   // Bir kez açılan fotoğrafta silme anahtarı alıcıya da gider: açtığı an sunucudaki kopyayı o siler.
@@ -586,7 +482,7 @@ export function deleteDm(s: State, id: string, everyone: boolean) {
   if (!d) return;
   tomb(s.dms, id, tick());
   const c = get(s.contacts, d.peer);
-  if (everyone && d.mine && c?.status === "active") queue(s, c, "undm", { id });
+  if (everyone && d.mine && isFriend(c)) queue(s, c, "undm", { id });
 }
 
 /** Bir kez açılan fotoğrafı açılmış sayar: bizdeki bağlantısı silinir, gönderene haber gider. */
@@ -595,15 +491,22 @@ export function markOpened(s: State, id: string) {
   if (!d?.once || d.mine || !d.img) return;
   s.dms[id] = { ...d, u: tick(), img: undefined, opened: true };
   const c = get(s.contacts, d.peer);
-  if (c?.status === "active") queue(s, c, "opened", { id });
+  if (isFriend(c)) queue(s, c, "opened", { id });
 }
 
 export function rename(s: State, raw: string) {
   const name = clean(raw, MAX_NAME);
   if (!name || name === s.me.name) return;
   s.me = { ...s.me, u: tick(), name };
-  broadcast(s, "profile", profile(s));
+  tellAll(s);
   for (const [id, g] of live(s.groups)) if (g.status === "member") queue(s, cardOf(s, g.owner) ?? g.card, "gname", { g: id, name });
+}
+
+/** Profilin yazısı ve görselleri. Fotoğraf takipçilere ve takip ettiklerimize gider, gerisi yalnızca profil sayfasındadır. */
+export function setFace(s: State, patch: Partial<Omit<Face, "u">>) {
+  const old = s.face.photo?.id;
+  s.face = { ...s.face, ...patch, u: tick() };
+  if (s.face.photo?.id !== old) tellAll(s);
 }
 
 const broadcast = (s: State, t: string, b: unknown) => {
@@ -612,13 +515,15 @@ const broadcast = (s: State, t: string, b: unknown) => {
 
 export function setPhone(s: State, phone: string) {
   s.me = { ...s.me, u: tick(), phone };
-  if (s.privacy.showPhone) broadcast(s, "profile", profile(s));
+  if (s.privacy.showPhone) tellFriends(s);
 }
 
-export function setPrivacy(s: State, patch: Partial<Omit<Privacy, "u">>) {
+/** Profili açıp gizlemek ayrı bir iştir (bkz. follow.ts `setOpen`). */
+export function setPrivacy(s: State, patch: Partial<Omit<Privacy, "u" | "open">>) {
   const old = s.privacy;
   s.privacy = { ...old, ...patch, u: tick() };
-  if (s.privacy.showPhone !== old.showPhone) broadcast(s, "profile", profile(s));
+  if (s.privacy.showPhone !== old.showPhone) tellFriends(s);
+  if (s.privacy.listed !== old.listed) tellAll(s);
   // Kapatınca arkadaşlardaki son bilgi de silinsin.
   if (old.lastSeen && !s.privacy.lastSeen) broadcast(s, "seen", { on: false });
 }
@@ -632,18 +537,15 @@ export function markRead(s: State, peer: string) {
   const last = live(s.dms).filter(([, d]) => d.peer === peer && !d.mine).sort((a, b) => b[1].u - a[1].u)[0];
   s.reads[peer] = { u: tick() };
   const c = get(s.contacts, peer);
-  if (last && c?.status === "active" && s.privacy.readReceipts) queue(s, c, "read", { id: last[0] });
+  if (last && isFriend(c) && s.privacy.readReceipts) queue(s, c, "read", { id: last[0] });
 }
 /** Grubu son açtığımızdan beri gelen paylaşımlar. */
 export const freshIn = (s: State, k: Keys, group: string) =>
   live(s.posts).filter(([, p]) => p.group === group && p.from !== k.id && p.u > (s.reads[group]?.u ?? 0)).length;
-/** Grup ya da iş sayfası açıldı. Kimseye bildirilmez. */
+/** Grup, iş ya da hareketler sayfası açıldı. Kimseye bildirilmez. */
 export const markSeen = (s: State, id: string) => void (s.reads[id] = { u: tick() });
-export const setPref = (s: State, group: string, patch: Partial<Pref>) => void (s.prefs[group] = { ...get(s.prefs, group), ...patch, u: tick() });
-export const setVerified = (s: State, id: string, verified: boolean) => {
-  const c = get(s.contacts, id);
-  if (c) s.contacts[id] = { ...c, u: tick(), verified };
-};
+/** Kişiye ya da gruba kendi bakışımız; kimseye bildirilmez. */
+export const setPref = (s: State, id: string, patch: Partial<Pref>) => void (s.prefs[id] = { ...get(s.prefs, id), ...patch, u: tick() });
 export const saveCircle = (s: State, id: string, name: string, members: string[]) => {
   const n = clean(name, MAX_NAME);
   if (!n) throw new Error("Çembere bir ad ver.");
@@ -657,95 +559,19 @@ export const deleteCircle = (s: State, id: string) => tomb(s.circles, id, tick()
 export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   const { from, b } = m;
   if (from === k.id || m.ts < now - STALE_DAYS * DAY || get(s.blocked, from)) return;
+  if (applyFollow(s, k, m, now) || applyPost(s, k, m, now) || applyNote(s, m, now) || applyGroup(s, k, m, now) || applyJob(s, k, m, now)) return;
+
+  // Geri kalanı yalnızca arkadaşlar arasındadır. Önceki arkadaşlıktan kalan zarflar yeniden oynatılamaz; pay, saat farkı içindir.
+  const c = get(s.contacts, from);
+  if (!isFriend(c) || m.ts < Math.max(c.followTs, c.fanTs) - 3_600_000) return;
   const ts = Math.min(m.ts, now);
-  const old = Object.hasOwn(s.contacts, from) ? s.contacts[from] : undefined;
-  const c = old && !old.del ? old : undefined;
-
-  if (m.t === "request") {
-    if (!isCard(b.card) || b.card.sign !== from || (old && old.epoch >= m.ts)) return;
-    // İptal edilmiş bir davetle gelen istekler görünmez.
-    if (!c && (b.inv !== s.token.v || !s.privacy.requests || live(s.contacts).filter(([, x]) => x.status === "incoming").length >= MAX_REQUESTS)) return;
-    if (c && c.box !== b.card.box) return;
-    s.contacts[from] = {
-      u: Math.max(now, (old?.u ?? 0) + 1),
-      ...bare(b.card),
-      name: clean(b.name, MAX_NAME) || "İsimsiz",
-      status: c && c.status !== "incoming" ? "active" : "incoming",
-      reqId: m.id, epoch: m.ts, tokenTs: m.ts, nameTs: m.ts,
-      verified: c?.verified,
-    };
-    if (c?.status === "pending") queue(s, s.contacts[from]!, "profile", profile(s));
-    // Zaten arkadaşsak karşı taraf hesabını sıfırlamış olabilir; bekletmeden onayla.
-    if (c?.status === "active") queue(s, s.contacts[from]!, "accept", { re: m.id, ...profile(s), token: s.token.v });
-    return;
-  }
-
-  if (applyGroup(s, k, m, now) || applyJob(s, k, m, now) || !c) return;
-  const put = (patch: Partial<Contact>) => void (s.contacts[from] = { ...c, ...patch, u: Math.max(now, c.u + 1) });
-
-  if (m.t === "accept") {
-    if (c.status !== "pending" || b.re !== c.reqId || !isToken(b.token)) return;
-    put({
-      phone: sharedPhone(b.phone), bell: sharedBell(b.bell), status: "active", name: clean(b.name, MAX_NAME) || "İsimsiz",
-      token: b.token, epoch: m.ts, tokenTs: m.ts, nameTs: m.ts,
-    });
-    if (s.privacy.showPhone || s.bell.v) queue(s, s.contacts[from]!, "profile", profile(s));
-    return;
-  }
-  if (m.t === "token") {
-    if (isToken(b.token) && m.ts > c.tokenTs) put({ token: b.token, tokenTs: m.ts, bell: sharedBell(b.bell) });
-    return;
-  }
-
-  if (m.t === "bye") {
-    if (c.status !== "pending" && m.ts > c.epoch) forget(s, from, now);
-    return;
-  }
-
-  // Önceki arkadaşlıktan kalan zarflar yeniden oynatılamaz; pay, karşı tarafın iki cihazı arasındaki saat farkı içindir.
-  if (c.status !== "active" || m.ts < c.epoch - HOUR) return;
   switch (m.t) {
-    case "profile": {
-      const name = clean(b.name, MAX_NAME);
-      if (name && m.ts > c.nameTs) put({ name, phone: sharedPhone(b.phone), bell: sharedBell(b.bell), nameTs: m.ts });
-      return;
-    }
-    case "post": {
-      const text = clean(b.text, MAX_POST);
-      const img = imageFrom(b.img);
-      if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !validExp(b.exp, now)) return;
-      // Grup alanı buraya ulaştıysa o grubun üyesi değiliz.
-      if (b.group === undefined) s.posts[m.id] = { u: now, from, ts, text, img, bg: bgFrom(b.bg), exp: b.exp };
-      return;
-    }
-    case "delete":
-      if (typeof b.id === "string" && get(s.posts, b.id)?.from === from) tomb(s.posts, b.id, now);
-      return;
-    case "expire": {
-      const p = typeof b.id === "string" ? get(s.posts, b.id) : undefined;
-      if (p?.from === from) expireAt(s, b.id, b.exp, m.ts, now);
-      return;
-    }
     case "seen":
       if ((s.seen[from]?.u ?? 0) < ts) s.seen[from] = b.on === true ? { u: ts } : ({ u: ts, del: true } as Rec);
       return;
     case "read": {
       const d = typeof b.id === "string" ? get(s.dms, b.id) : undefined;
       if (d?.mine && d.peer === from && (s.readBy[from]?.ts ?? 0) < d.ts) s.readBy[from] = { u: now, ts: d.ts };
-      return;
-    }
-    case "react": {
-      if (typeof b.post !== "string" || get(s.posts, b.post)?.from !== k.id || get(s.posts, b.post)?.group) return;
-      const key = `${b.post}.${from}`;
-      if ((s.reacts[key]?.u ?? 0) < m.ts) s.reacts[key] = { u: m.ts, post: b.post, from, on: b.on === true };
-      return;
-    }
-    case "reply": {
-      const p = typeof b.post === "string" ? get(s.posts, b.post) : undefined;
-      const text = clean(b.text, MAX_POST);
-      const allowed = p && !p.group && (p.from === from || (p.from === k.id && p.to?.includes(from)));
-      if (!allowed || !text || Object.hasOwn(s.replies, m.id)) return;
-      s.replies[m.id] = { u: now, post: b.post, peer: from, mine: false, ts, text };
       return;
     }
     case "dm": {
@@ -768,12 +594,6 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
       return;
     }
   }
-}
-
-/** Paylaşanın süreyi değiştiren mesajı. */
-export function expireAt(s: State, id: string, exp: unknown, ts: number, now: number) {
-  const p = s.posts[id]!;
-  if (validExp(exp, now) && ts > (p.et ?? 0)) s.posts[id] = { ...p, u: Math.max(now, p.u + 1), exp, et: ts };
 }
 
 /** Gelen görsel bilgisini doğrular; silme anahtarını dışarıda bırakır. */

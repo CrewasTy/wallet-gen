@@ -1,9 +1,7 @@
 // Özel gruplar. Üyelik kararını grubun sahibinin uygulaması verir; sunucu grubun varlığını bile bilmez.
 import { type Card, type Keys, type Message, b64, bare, decodeInvite, encodeInvite, fromUtf8, isCard, isToken, newId, unb64, utf8 } from "./crypto";
 import { ebruFor, isCover } from "./look";
-import {
-  DAY, type ImageRef, MAX_NAME, MAX_POST, type State, bgFrom, cardOf, clean, dropOrphans, expireAt, get, imageFrom, live, myCard, queue, tick, tomb, unqueue, validExp,
-} from "./state";
+import { DAY, type ImageRef, MAX_NAME, type State, cardOf, clean, dropOrphans, get, imageFrom, live, myCard, myDoor, queue, tick, tomb, unqueue } from "./state";
 import type { Price } from "./wallet";
 
 export const MAX_MEMBERS = 100;
@@ -29,6 +27,8 @@ export interface Group {
   owner: string;
   /** Sahibinin kartı; üyeliğe girmeden önce ona ulaşmak için. */
   card: Card;
+  /** Üyenin paylaştığı grup bağlantısına konan teslim anahtarı; sahibinin yabancılara açık anahtarıdır. */
+  door?: string;
   rule: Rule;
   rev: number;
   /** `boya.tohum`, "perde" ya da "photo". */
@@ -57,13 +57,15 @@ export interface Join {
   /** Elden ya da havaleyle ödeyenin yazdığı not. */
   note?: string;
 }
-/** Üyenin gruba kendi bakışı; kimseye gönderilmez. */
+/** Gruba ya da kişiye kendi bakışımız; kimseye gönderilmez. */
 export interface Pref {
   u: number;
   del?: true;
   star?: boolean;
   /** Paylaşımları akışta görünmez. */
   quiet?: boolean;
+  /** Güvenlik numarasını yüz yüze karşılaştırdık. */
+  verified?: boolean;
 }
 
 const ID = /^[A-Za-z0-9_-]{22}$/;
@@ -73,7 +75,7 @@ export function memberOf(s: State, id: string, person: string): Group | undefine
   const g = get(s.groups, id);
   return g && (g.status === "owner" || g.status === "member") && g.members.some((m) => m.sign === person) ? g : undefined;
 }
-/** Arkadaş olmasak da yazışabildiğimiz kişiler: ortak grup üyeleri ve birlikte iş yaptıklarımız. */
+/** Takipleşmesek de yazışabildiğimiz kişiler: ortak grup üyeleri ve birlikte iş yaptıklarımız. */
 export function peersOf(s: State): Map<string, Member> {
   const out = new Map<string, Member>();
   for (const [, o] of live(s.orders)) out.set(o.peer, { ...o.card, name: o.name });
@@ -87,7 +89,8 @@ export const nameIn = (s: State, group: string, person: string) => get(s.groups,
 /** Bağlantı her zaman sahibine götürür; üye de paylaşabilir. */
 export function groupLink(s: State, k: Keys, id: string) {
   const g = s.groups[id]!;
-  const card = g.status === "owner" ? myCard(s, k) : (cardOf(s, g.owner) ?? g.card);
+  const owner = cardOf(s, g.owner) ?? g.card;
+  const card = g.status === "owner" ? myDoor(s, k) : { ...owner, token: g.door ?? owner.token };
   return b64(utf8(JSON.stringify({ v: 1, g: id, n: g.name, c: encodeInvite(card) })));
 }
 
@@ -155,7 +158,15 @@ export function infoFor(s: State, id: string, person: string) {
   const m = g?.members.find((x) => x.sign === person);
   if (!g || !m) return undefined;
   const { rev, rule, solo, pin, total, members } = g;
-  return { g: id, rev, ...face(g), rule, solo, pin, total, members: solo ? [members[0], m] : members };
+  return { g: id, rev, ...face(g), door: s.door.v, rule, solo, pin, total, members: solo ? [members[0], m] : members };
+}
+/** Bağlantılardaki teslim anahtarımız yenilendi; üyelerin paylaştığı grup bağlantıları da yenisini taşısın. */
+export function renewDoors(s: State) {
+  for (const [id, g] of live(s.groups)) {
+    if (g.status !== "owner") continue;
+    s.groups[id] = { ...g, u: tick(), rev: g.rev + 1 };
+    tellAll(s, id);
+  }
 }
 
 /** Bir üyenin kendi değişikliği. Hemen duyurulmaz; yoksa adını durmadan değiştiren biri sahibine herkese gönderim yaptırırdı. */
@@ -192,11 +203,12 @@ export function pinPost(s: State, k: Keys, post: string, on: boolean) {
   if (p?.group && p.from === k.id && owned(s, p.group)) publish(s, k, p.group, { pin: on ? post : undefined });
 }
 
-export function inviteToGroup(s: State, k: Keys, id: string, friend: string) {
+/** Yalnızca takipçiler davet edilebilir: davet, takip edilen kişiden gelirse görünür. */
+export function inviteToGroup(s: State, id: string, fan: string) {
   const g = owned(s, id);
-  const c = get(s.contacts, friend);
-  if (!g || c?.status !== "active" || g.members.some((m) => m.sign === friend)) return;
-  s.joins[`${id}.${friend}`] = { u: tick(), card: bare(c), name: c.name, status: "invited" };
+  const c = get(s.contacts, fan);
+  if (!g || c?.fan !== "on" || g.members.some((m) => m.sign === fan)) return;
+  s.joins[`${id}.${fan}`] = { u: tick(), card: bare(c), name: c.name, status: "invited" };
   queue(s, c, "ginvite", { g: id, ...face(g) });
 }
 
@@ -209,7 +221,7 @@ function admit(s: State, k: Keys, id: string, person: string) {
   const p = g.pin ? get(s.posts, g.pin) : undefined;
   if (!p) return;
   s.posts[g.pin!] = { ...p, u: tick(), to: [...(p.to ?? []), person] };
-  queue(s, j.card, "post", { text: p.text, exp: p.exp, img: imageFrom(p.img), bg: p.bg, group: id, at: p.ts }, g.pin);
+  queue(s, j.card, "post", { p: g.pin }, g.pin);
 }
 export function approveJoin(s: State, k: Keys, id: string, person: string) {
   if ((owned(s, id)?.members.length ?? 0) >= MAX_MEMBERS) throw new Error(`Grup dolu: en çok ${MAX_MEMBERS} kişi olabilir.`);
@@ -350,41 +362,6 @@ const isRule = (r: any): r is Rule =>
 /** Grupla ilgili mesajı işler; ilgisizse false döner. */
 export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean {
   const { from, b } = m;
-  const ts = Math.min(m.ts, now);
-
-  if (m.t === "token") {
-    if (!get(s.contacts, from) && peersOf(s).has(from) && isToken(b.token) && (s.peers[from]?.u ?? 0) < m.ts) s.peers[from] = { u: m.ts, token: b.token };
-    return false;
-  }
-
-  // Grup içeriği: hem gönderen hem biz üye olmalıyız.
-  const about = typeof b.post === "string" ? b.post : typeof b.id === "string" ? b.id : "";
-  const target = get(s.posts, about);
-  const gid = m.t === "post" ? b.group : target?.group;
-  if (["post", "delete", "expire", "react", "reply"].includes(m.t) && typeof gid === "string") {
-    if (!ID.test(gid) || !memberOf(s, gid, k.id) || !memberOf(s, gid, from)) return true;
-    if (m.t === "post") {
-      const g = get(s.groups, gid)!;
-      const text = clean(b.text, MAX_POST);
-      const img = imageFrom(b.img);
-      if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !validExp(b.exp, now) || (g.solo && from !== g.owner)) return true;
-      // Sonradan katılana gönderilen sabit paylaşım ilk günkü tarihiyle durur.
-      s.posts[m.id] = { u: now, from, ts: typeof b.at === "number" ? Math.max(0, Math.min(b.at, ts)) : ts, text, img, bg: bgFrom(b.bg), exp: b.exp, group: gid };
-    } else if (m.t === "delete") {
-      // Grubun sahibi kurallara uymayan paylaşımı da kaldırabilir.
-      if (target!.from === from || get(s.groups, gid)?.owner === from) tomb(s.posts, about, now);
-    } else if (m.t === "expire") {
-      if (target!.from === from) expireAt(s, about, b.exp, m.ts, now);
-    } else if (m.t === "react") {
-      const key = `${about}.${from}`;
-      if ((s.reacts[key]?.u ?? 0) < m.ts) s.reacts[key] = { u: m.ts, post: about, from, on: b.on === true };
-    } else {
-      const text = clean(b.text, MAX_POST);
-      if (text && !Object.hasOwn(s.replies, m.id)) s.replies[m.id] = { u: now, post: about, peer: from, mine: false, ts, text, group: gid };
-    }
-    return true;
-  }
-
   if (!["ginvite", "gjoin", "gpay", "gleave", "gname", "greport", "ginfo", "goffer", "gno"].includes(m.t)) return false;
   const id = b.g;
   if (typeof id !== "string" || !ID.test(id)) return true;
@@ -394,7 +371,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
   if (m.t === "ginvite") {
     const c = get(s.contacts, from);
     const idle = live(s.groups).filter(([gid, x]) => gid !== id && x.owner === from && (x.status === "invited" || x.status === "closed")).length;
-    if (c?.status !== "active" || (g && g.status !== "closed") || idle >= MAX_INVITES) return true;
+    if (c?.follow !== "on" || (g && g.status !== "closed") || idle >= MAX_INVITES) return true;
     s.groups[id] = { u: now, ...faceFrom(b, id), owner: from, card: bare(c), rule: { kind: "invite" }, rev: 0, total: 0, members: [], status: "invited" };
     return true;
   }
@@ -406,6 +383,9 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
       if (!isCard(b.card) || b.card.sign !== from || (s.joins[key]?.u ?? 0) >= m.ts && j?.status !== "invited") return true;
       const card = bare(b.card);
       const name = clean(b.name, MAX_NAME) || "İsimsiz";
+      // Katılmak isteyen ana teslim anahtarını verir; kişi kaydımızda bağlantısındaki duruyor olabilir.
+      const c = get(s.contacts, from);
+      if (c && c.token !== card.token && m.ts > c.infoTs) s.contacts[from] = { ...c, u: Math.max(now, c.u + 1), token: card.token };
       const old = g.members.find((x) => x.sign === from);
       if (old) {
         // Kaydını kaybetmiş üye: grup ona yeniden anlatılır, yeni teslim anahtarını öbürleri topluca öğrenir.
@@ -453,7 +433,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
     const members = (b.members as any[]).filter(isCard).map((x: any) => ({ sign: x.sign, box: x.box, mb: x.mb, token: x.token, name: clean(x.name, MAX_NAME) || "İsimsiz" }));
     if (!members.some((x) => x.sign === k.id)) return true;
     s.groups[id] = {
-      ...g, u, rev: b.rev, ...faceFrom(b, id), rule: b.rule, solo: b.solo === true, pin: typeof b.pin === "string" ? b.pin : undefined,
+      ...g, u, rev: b.rev, ...faceFrom(b, id), door: isToken(b.door) ? b.door : undefined, rule: b.rule, solo: b.solo === true, pin: typeof b.pin === "string" ? b.pin : undefined,
       total: Number.isInteger(b.total) && b.total > 0 ? b.total : members.length, members, status: "member", reason: undefined,
     };
     dropOrphans(s);

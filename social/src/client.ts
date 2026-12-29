@@ -1,14 +1,18 @@
 // Sunucuyla konuşan motor. Tarayıcı arayüzünden bağımsızdır, bu yüzden testlerde aynen çalışır.
 import {
-  type Card, type Keys, type Locker, authMessage, b64, boxPrint, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, lockerSeed, newId, normalizePhone,
-  openLocker, openSeal, random, seal, sha256, signDetached, unb64, unlock, utf8,
+  type Card, type Keys, type Locker, type PageRef, authMessage, b64, boxPrint, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, lockerSeed, markOf, newId, normalizePhone,
+  openLocker, openSeal, passOf, random, seal, sha256, signDetached, unb64, unlock, utf8,
 } from "./crypto";
+import { follows } from "./follow";
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
 import { endOrders, ownJobs, spread } from "./jobs";
+import { type PageData, buildPage, myPage, openPage, pageOf, sealPage } from "./page";
+import { type Draft, type Original, type Post, addPost, iLike, takePosts, toggleReact } from "./posts";
 import {
-  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, bellFor, cardOf, fill, friends, live, merge, myCard, newState, prune, queue, serialize,
-  setBell, setLocker, setLook, setPhone, setPrivacy, tomb, upgrade,
+  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, bellFor, cardOf, fill, get, live, merge, myDoor, newState, prune, queue, serialize,
+  setBell, setFace, setLocker, setLook, setPhone, setPrivacy, tomb, upgrade,
 } from "./state";
+import { type Say, openSay, sealSay, tellLike, tellSay, tellShare, tellUnsay } from "./talk";
 import type { Price } from "./wallet";
 
 export class ApiError extends Error {
@@ -36,6 +40,19 @@ export interface ServerView {
   devices: number;
 }
 
+/** Paylaşımın altındaki konuşma. */
+export interface Talk {
+  /** Sunucudaki sürümü; değişmediyse yeniden inmez. */
+  v: number;
+  likes: number;
+  liked: boolean;
+  closed: boolean;
+  count: number;
+  /** En yeni yorumlar, eskiden yeniye; en çok `tail` tane. */
+  says: Say[];
+  tail: number;
+}
+
 export type Verify = (price: Price, hash: string, text: string, sig: string) => Promise<boolean | null>;
 
 const SEEN_EVERY = 15 * 60_000;
@@ -56,6 +73,13 @@ export class Client {
   private version = 0;
   private registered = "";
   private listed = "";
+  /** Sunucudaki profil sayfamızın özeti; boşsa yeniden yazılacak. */
+  private paged = "";
+  /** Profil sayfamız kuralları çiğnediği için kaldırıldıysa sunucunun bildirdiği. */
+  pageError = "";
+  /** Görüntülenen sayfa ve konuşmalar; yalnızca bellekte durur. */
+  readonly pages = new Map<string, PageData>();
+  readonly talks = new Map<string, Talk>();
   private boxKeys = new Map<string, Uint8Array>();
   private seenAt = 0;
   private dirty = false;
@@ -68,12 +92,12 @@ export class Client {
   }
 
   static async requestCode(phone: string, origin = "") {
-    await send(origin, "POST", "/api/phone/start", utf8(JSON.stringify({ phone: normalizePhone(phone) })));
+    await send(origin, "POST", "/api/phone/start", json({ phone: normalizePhone(phone) }));
   }
 
   static async confirmCode(rawPhone: string, code: string, origin = ""): Promise<Ticket> {
     const phone = normalizePhone(rawPhone);
-    const res = await send(origin, "POST", "/api/phone/verify", utf8(JSON.stringify({ phone, code: code.trim() })));
+    const res = await send(origin, "POST", "/api/phone/verify", json({ phone, code: code.trim() }));
     return { phone, ...((await res.json()) as { ticket: string; backup: string | null }) };
   }
 
@@ -165,7 +189,7 @@ export class Client {
   }
 
   private bindPhone(t: Ticket, backup: string) {
-    return this.signed("PUT", "/api/phone", utf8(JSON.stringify({ ticket: t.ticket, backup })));
+    return this.signed("PUT", "/api/phone", json({ ticket: t.ticket, backup }));
   }
 
   async changePhone(t: Ticket, backup: string) {
@@ -178,7 +202,7 @@ export class Client {
   async changePassword(password: string) {
     if (!this.state.me.phone) return;
     const backup = await lockWithPassword(this.phrase, password);
-    await this.signed("PUT", "/api/phone/backup", utf8(JSON.stringify({ backup })));
+    await this.signed("PUT", "/api/phone/backup", json({ backup }));
   }
 
   async serverView(): Promise<ServerView> {
@@ -187,7 +211,7 @@ export class Client {
 
   /** Bu cihazın bildirim adresini sunucuya yazar ya da siler. Son cihaz da kapanınca arkadaşlardaki zil kalkar. */
   async setAlerts(address: string, on: boolean) {
-    const res = await this.signed("PUT", "/api/push", utf8(JSON.stringify({ address, on })));
+    const res = await this.signed("PUT", "/api/push", json({ address, on }));
     const { devices } = (await res.json()) as { devices: number };
     if (devices > 0 !== (this.state.bell.v !== "")) await this.mutate((s) => setBell(s, devices > 0));
   }
@@ -205,7 +229,7 @@ export class Client {
 
   /** Numarasıyla bulunmaya izin vermiş kişinin kartını getirir. */
   async findByPhone(phone: string): Promise<Card> {
-    const res = await this.signed("POST", "/api/phone/find", utf8(JSON.stringify({ phone: normalizePhone(phone) })));
+    const res = await this.signed("POST", "/api/phone/find", json({ phone: normalizePhone(phone) }));
     const { card } = (await res.json()) as { card: unknown };
     if (!isCard(card)) throw new Error("Sunucudan geçersiz yanıt geldi.");
     return card;
@@ -249,7 +273,7 @@ export class Client {
     if (this.closed) return;
     try {
       await this.exclusive(async () => {
-        if (!this.registered) await this.persist();
+        if (!this.registered || !this.paged) await this.persist();
         let taken: number[] = [];
         for (let more = true; more; ) {
           const box = await this.signed("GET", "/api/inbox", undefined, { "x-after": String(taken.at(-1) ?? 0), ...(!here && { "x-away": "1" }) });
@@ -276,7 +300,7 @@ export class Client {
           more = rest;
           if (more && taken.length < SAVE_EVERY) continue;
           await this.persist();
-          if (taken.length) await this.signed("POST", "/api/ack", utf8(JSON.stringify(taken)));
+          if (taken.length) await this.signed("POST", "/api/ack", json(taken));
           taken = [];
         }
       });
@@ -286,6 +310,7 @@ export class Client {
       throw e;
     }
     await this.flush();
+    await this.greet();
     const { seed } = this.state.locker;
     if (seed && Math.random() < LOCKER_ODDS) await this.saveLocker(seed).catch(() => {});
   }
@@ -373,9 +398,8 @@ export class Client {
     return { id: ((await res.json()) as { id: string }).id, key: b64(key), w, h, del };
   }
 
-  async fetchImage(ref: ImageRef): Promise<Uint8Array> {
-    const res = await this.request("GET", `/api/blob/${ref.id}`);
-    return unlock(new Uint8Array(await res.arrayBuffer()), unb64(ref.key));
+  fetchImage(ref: ImageRef): Promise<Uint8Array> {
+    return fetchImage(ref, this.origin);
   }
 
   async deleteImage(ref?: ImageRef) {
@@ -390,17 +414,134 @@ export class Client {
     await this.deleteImage(old);
   }
 
-  /** Arkadaşlara haber verir, sonra sunucudaki her şeyi siler. */
+  /** Profil fotoğrafı ya da kapağı. */
+  async setFacePhoto(what: "photo" | "back", bytes: Uint8Array, w: number, h: number) {
+    const img = await this.uploadImage(bytes, w, h, 0);
+    const old = this.state.face[what];
+    await this.mutate((s) => setFace(s, what === "back" ? { back: img, cover: "photo" } : { photo: img }));
+    await this.deleteImage(old);
+  }
+  async dropFacePhoto() {
+    const old = this.state.face.photo;
+    await this.mutate((s) => setFace(s, { photo: undefined }));
+    await this.deleteImage(old);
+  }
+
+  /* ---------- Profil sayfaları, beğeni ve yorum ---------- */
+
+  /** Kişinin profil sayfası. `ref` yoksa kişinin bize verdiği anahtar kullanılır. */
+  async page(from: string, ref = pageOf(this.state, this.keys, from)): Promise<PageData> {
+    if (!ref) throw new ApiError(403, "Bu profil sana kapalı.");
+    try {
+      const page = await fetchPage(from, ref, this.origin);
+      this.pages.set(from, page);
+      return page;
+    } catch (e) {
+      const slot = `hi.${from}`;
+      // Takip ettiğimiz birinin sayfası açılmıyorsa anahtarını kaçırmış olabiliriz; iki günde bir sorarız.
+      if (e instanceof ApiError && e.status === 403 && get(this.state.contacts, from)?.follow === "on" && !this.state.outbox[slot])
+        await this.mutate((s) => queue(s, s.contacts[from]!, "hi", {}, newId(), slot));
+      throw e;
+    }
+  }
+
+  /** Yeni takip edilenlerin son paylaşımlarını akışa alır. */
+  private async greet() {
+    for (const [id, { fresh, page }] of follows(this.state)) {
+      if (!fresh || !page) continue;
+      const { posts } = await this.page(id).catch((e) => (e instanceof ApiError ? { posts: [] } : Promise.reject(e)));
+      await this.mutate((s) => {
+        const c = get(s.contacts, id);
+        if (!c?.fresh) return;
+        s.contacts[id] = { ...c, u: c.u + 1, fresh: undefined };
+        takePosts(s, id, posts);
+      });
+    }
+  }
+
+  /** Paylaşımın beğeni sayısı ve son `tail` yorumu. */
+  async talk(id: string, p: Post, ref: PageRef, tail: number): Promise<Talk> {
+    const old = this.talks.get(id);
+    const talk = await fetchTalk(id, p, ref, tail, { origin: this.origin, like: hash(markOf(this.keys, "like", id)), old });
+    // Engellenen kişinin yorumu görünmez; kendi paylaşımımızdaysa silinir.
+    const hidden = talk.says.filter((x) => get(this.state.blocked, x.from));
+    if (p.mine) for (const x of hidden) void this.unsay(id, p, x).catch(() => {});
+    const shown = { ...talk, says: talk.says.filter((x) => !hidden.includes(x)) };
+    this.keep(id, shown);
+    return shown;
+  }
+  private keep(id: string, talk: Talk) {
+    if (this.talks.get(id) === talk) return;
+    this.talks.set(id, talk);
+    this.onChange();
+  }
+
+  /** Beğenir ya da geri alır. `card`: tanımadığımız sahibinin açık profilindeki kartı. */
+  async like(id: string, p: Post, ref: PageRef, card?: Card) {
+    const known = !!get(this.state.posts, id);
+    const old = this.talks.get(id);
+    const on = !(known ? iLike(this.state, this.keys, id) : old?.liked);
+    if (old) this.keep(id, { ...old, liked: on, likes: Math.max(0, old.likes + (on ? 1 : -1)) });
+    const mark = markOf(this.keys, "like", id);
+    try {
+      await this.request(on ? "PUT" : "DELETE", `/api/talk/${id}`, undefined, on ? { "x-pass": passOf(ref), "x-like": hash(mark) } : { "x-delete": mark });
+    } catch (e) {
+      if (old) this.keep(id, old);
+      throw e;
+    }
+    await this.mutate((s, k) => {
+      if (known && iLike(s, k, id) !== on) toggleReact(s, k, id);
+      const to = p.mine ? undefined : (cardOf(s, p.from) ?? card);
+      if (to) tellLike(s, to, id, on);
+    });
+  }
+
+  async say(id: string, p: Post, ref: PageRef, text: string, re?: Say, card?: Card) {
+    const { say, data } = sealSay(this.state, this.keys, id, p, text, re?.re ?? re?.id);
+    await this.request("POST", `/api/talk/${id}`, data, { "x-pass": passOf(ref), "x-id": say.id, "x-delete-hash": hash(markOf(this.keys, "say", say.id)) });
+    const old = this.talks.get(id);
+    if (old) this.keep(id, { ...old, v: 0, count: old.count + 1, says: [...old.says, say] });
+    await this.mutate((s, k) => {
+      const target = re && (cardOf(s, re.from) ?? this.pages.get(re.from)?.card);
+      tellSay(s, k, { id, from: p.from, exp: p.exp }, say, re?.id, p.mine ? undefined : (cardOf(s, p.from) ?? card), target);
+    });
+  }
+  private dropSay(talk: string, id: string) {
+    return this.request("POST", "/api/unsay", json({ talk, id, del: markOf(this.keys, "say", id) }));
+  }
+  /** Yorumu siler: kendi yazdığımızı ya da kendi paylaşımımızın altındakini. */
+  async unsay(id: string, p: Post, say: Say) {
+    const own = say.from === this.keys.id;
+    await (own ? this.dropSay(id, say.id) : signedSend(this.keys.page, this.origin, "POST", "/api/unsay", json({ talk: id, id: say.id })))
+      .catch((e) => (e instanceof ApiError && e.status === 404 ? undefined : Promise.reject(e)));
+    const old = this.talks.get(id);
+    if (old?.says.some((x) => x.id === say.id)) this.keep(id, { ...old, v: 0, count: old.count - 1, says: old.says.filter((x) => x.id !== say.id) });
+    if (own) await this.mutate((s) => tellUnsay(s, say.id, p.mine ? undefined : cardOf(s, p.from)));
+  }
+
+  /** Başkasının paylaşımını kendi takipçilerimize taşır; aslının sahibine haber verir. */
+  async share(o: Draft & { of: Original }) {
+    const { from, page, id } = o.of;
+    const card = from === this.keys.id ? undefined : (cardOf(this.state, from) ?? (page && (await this.page(from, page)).card));
+    await this.mutate((s, k) => {
+      addPost(s, k, o);
+      if (card) tellShare(s, k, card, id);
+    });
+  }
+
+  /** Takipçilere haber verir, sonra sunucudaki her şeyi siler. */
   async deleteAccount() {
     const s = this.state;
     const photos = [...live(s.posts), ...live(s.dms), ...live(s.steps), ...ownJobs(s)].map(([, x]) => x.img);
-    for (const img of [...photos, ...live(s.groups).map(([, g]) => g.photo), s.look.photo]) await this.deleteImage(img);
+    for (const img of [...photos, ...live(s.groups).map(([, g]) => g.photo), s.look.photo, s.face.photo, s.face.back]) await this.deleteImage(img);
+    for (const [id, x] of live(s.said)) await this.dropSay(x.post, id).catch(() => {});
     await this.mutate((s, k) => {
       endOrders(s, k);
       leaveAll(s);
-      for (const [, c] of friends(s)) queue(s, c, "bye", {});
+      for (const [, c] of live(s.contacts)) if (c.follow || c.fan === "on") queue(s, c, "bye", { re: c.askId });
     });
     await this.flush();
+    await signedSend(this.keys.page, this.origin, "DELETE", "/api/page");
     await this.dropLocker();
     await this.signed("DELETE", "/api/account");
     this.close();
@@ -426,20 +567,42 @@ export class Client {
     }
   }
 
-  private async persist() {
-    const hash = (token: string) => b64(sha256(utf8(token)));
-    const [token, bell] = [this.state.token.v, this.state.bell.v];
-    if (this.registered !== `${token}.${bell}`) {
-      await this.signed("PUT", "/api/mailbox", utf8(JSON.stringify({ tokenHash: hash(token), bellHash: bell ? hash(bell) : null, key: b64(this.keys.box.publicKey) })));
-      this.registered = `${token}.${bell}`;
+  /** Teslim anahtarlarının özetleri ve rehberdeki kart. */
+  private async register() {
+    const [token, door, bell] = [this.state.token.v, this.state.door.v, this.state.bell.v];
+    const reach = `${token}.${door}.${bell}`;
+    if (this.registered !== reach) {
+      await this.signed("PUT", "/api/mailbox", json({ tokenHash: hash(token), doorHash: hash(door), bellHash: bell ? hash(bell) : null, key: b64(this.keys.box.publicKey) }));
+      this.registered = reach;
     }
     // Numarayla bulunma açıksa davet kartı rehberde durur, kapalıysa sunucudan silinir.
-    const list = this.state.privacy.findable ? this.state.token.v : "-";
+    const list = this.state.privacy.findable ? door : "-";
     if (this.listed !== list) {
-      const card = this.state.privacy.findable ? myCard(this.state, this.keys) : null;
-      await this.signed("PUT", "/api/phone/card", utf8(JSON.stringify({ card })));
+      await this.signed("PUT", "/api/phone/card", json({ card: this.state.privacy.findable ? myDoor(this.state, this.keys) : null }));
       this.listed = list;
     }
+  }
+
+  /** Profil sayfasını değiştiyse yeniler. Yazılamazsa sonraki eşitlemede yeniden denenir. */
+  private async publish() {
+    const { text, talks } = buildPage(this.state, this.keys);
+    const ref = myPage(this.state, this.keys);
+    const print = hash([ref.key, text, JSON.stringify(talks)].join("\n"));
+    if (print === this.paged) return;
+    this.paged = "";
+    try {
+      const body = json({ rev: this.version, pass: hash(passOf(ref)), data: b64(sealPage(this.keys, ref, text)), talks });
+      await signedSend(this.keys.page, this.origin, "PUT", "/api/page", body);
+      this.pageError = "";
+    } catch (e) {
+      if (!(e instanceof ApiError) || e.status !== 403) return;
+      this.pageError = e.message;
+    }
+    this.paged = print;
+  }
+
+  private async persist() {
+    await this.register();
     if (this.dirty) spread(this.state, this.keys);
     for (let attempt = 0; this.dirty; attempt++) {
       try {
@@ -455,6 +618,9 @@ export class Client {
         this.onChange();
       }
     }
+    // Birleşme öbür cihazın daha yeni anahtarlarını getirmiş olabilir.
+    await this.register();
+    await this.publish();
   }
 
   /* ---------- HTTP ---------- */
@@ -466,6 +632,30 @@ export class Client {
   private request(method: string, path: string, body?: Uint8Array, headers: Record<string, string> = {}) {
     return send(this.origin, method, path, body, headers);
   }
+}
+
+const json = (v: unknown) => utf8(JSON.stringify(v));
+const hash = (secret: string) => b64(sha256(utf8(secret)));
+
+/* Bunlar hesap istemez: açık profil bağlantısını açan ziyaretçi de kullanır. */
+
+export async function fetchImage(ref: ImageRef, origin = ""): Promise<Uint8Array> {
+  const res = await send(origin, "GET", `/api/blob/${ref.id}`);
+  return unlock(new Uint8Array(await res.arrayBuffer()), unb64(ref.key));
+}
+export async function fetchPage(from: string, ref: PageRef, origin = ""): Promise<PageData> {
+  const res = await send(origin, "GET", `/api/page/${ref.id}`, undefined, { "x-pass": passOf(ref) });
+  return openPage(ref, from, new Uint8Array(await res.arrayBuffer()));
+}
+export async function fetchTalk(id: string, p: Post, ref: PageRef, tail: number, o: { origin?: string; like?: string; old?: Talk } = {}): Promise<Talk> {
+  const old = o.old && o.old.tail >= tail ? o.old : undefined;
+  const res = await send(o.origin ?? "", "GET", `/api/talk/${id}`, undefined, {
+    "x-pass": passOf(ref), "x-tail": String(tail), ...(o.like && { "x-like": o.like }), ...(old && { "x-v": String(old.v) }),
+  });
+  const { says, ...rest } = (await res.json()) as Omit<Talk, "says" | "tail"> & { says?: { id: string; d: string }[] };
+  if (!says) return old!;
+  const known = new Map(o.old?.says.map((x) => [x.id, x]));
+  return { ...rest, tail, says: says.flatMap((x) => known.get(x.id) ?? openSay(id, p.tk ?? "", x.id, unb64(x.d)) ?? []) };
 }
 
 type Pair = { publicKey: Uint8Array; secretKey: Uint8Array };

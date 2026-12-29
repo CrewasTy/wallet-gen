@@ -50,6 +50,8 @@ export interface Keys {
   box: { publicKey: Uint8Array; secretKey: Uint8Array };
   /** Sunucudaki posta kutusunun sahibi olduğunu kanıtlar; sosyal kimlikten bağımsızdır. */
   mailbox: nacl.SignKeyPair;
+  /** Profil sayfasının sahibi olduğunu kanıtlar; posta kutusuna ve sosyal kimliğe bağlanamaz. */
+  page: nacl.SignKeyPair;
   vault: Uint8Array;
   /** Sosyal kimliğin metin hali (imza anahtarı). */
   id: string;
@@ -68,6 +70,7 @@ export function deriveKeys(phrase: string): Keys {
     sign,
     box: kem.keygen(sub("kem")),
     mailbox: nacl.sign.keyPair.fromSeed(sub("mailbox")),
+    page: nacl.sign.keyPair.fromSeed(sub("page")),
     vault: sub("vault"),
     id: b64(sign.publicKey),
   };
@@ -209,29 +212,44 @@ export interface Card {
 /** Yalnızca kart alanları; kişi ya da üye kaydındaki ad ve benzeri dışarıda kalır. */
 export const bare = ({ sign, box, mb, token }: Card): Card => ({ sign, box, mb, token });
 
-export function encodeInvite(c: Card): string {
-  const body = concat(new Uint8Array([1]), unb64(c.sign), unb64(c.box), unb64(c.mb), unb64(c.token));
+/** Bağlantılardaki kod: tür, sabit uzunlukta alanlar ve yazım denetimi. */
+function pack(kind: number, ...parts: string[]): string {
+  const body = concat(new Uint8Array([kind]), ...parts.map(unb64));
   return b64(concat(body, sha256(body).subarray(0, 4)));
 }
+function unpack(text: string, tag: string, kind: number, sizes: number[]): string[] | undefined {
+  try {
+    const raw = unb64((text.split(`#${tag}=`).pop() ?? "").replace(/\s+/g, ""));
+    const body = raw.subarray(0, -4);
+    if (raw[0] !== kind || body.length !== sizes.reduce((n, x) => n + x, 1) || b64(sha256(body).subarray(0, 4)) !== b64(raw.subarray(-4))) return undefined;
+    let at = 1;
+    return sizes.map((n) => b64(raw.slice(at, (at += n))));
+  } catch {
+    return undefined;
+  }
+}
+
+export const encodeInvite = (c: Card) => pack(1, c.sign, c.box, c.mb, c.token);
 
 /** Kodu ya da `...#ekle=KOD` bağlantısını kabul eder. */
 export function decodeInvite(text: string): Card {
-  const code = (text.split("#ekle=").pop() ?? "").replace(/\s+/g, "");
-  let raw: Uint8Array;
-  try {
-    raw = unb64(code);
-  } catch {
-    throw new Error("Davet kodu okunamadı.");
-  }
-  const body = raw.subarray(0, 113);
-  if (raw.length !== 117 || raw[0] !== 1 || b64(sha256(body).subarray(0, 4)) !== b64(raw.subarray(113)))
-    throw new Error("Davet kodu eksik ya da hatalı. Tamamını kopyaladığından emin ol.");
-  return {
-    sign: b64(body.slice(1, 33)),
-    box: b64(body.slice(33, 65)),
-    mb: b64(body.slice(65, 97)),
-    token: b64(body.slice(97, 113)),
-  };
+  const [sign, box, mb, token] = unpack(text, "ekle", 1, [32, 32, 32, 16]) ?? [];
+  if (!token) throw new Error("Davet kodu eksik ya da hatalı. Tamamını kopyaladığından emin ol.");
+  return { sign: sign!, box: box!, mb: mb!, token };
+}
+
+/** Sunucudaki şifreli profil sayfasının adresi ve anahtarı. Anahtarı bilen okur. */
+export interface PageRef {
+  id: string;
+  key: string;
+}
+
+/** Açık profilin bağlantısı. Kod adresin # sonrasında durduğu için sunucuya gitmez. */
+export const encodeProfile = (sign: string, p: PageRef) => pack(2, sign, p.id, p.key);
+export function decodeProfile(text: string): { sign: string; page: PageRef } {
+  const [sign, id, key] = unpack(text, "profil", 2, [32, 32, 32]) ?? [];
+  if (!key) throw new Error("Profil bağlantısı eksik ya da hatalı. Tamamını kopyaladığından emin ol.");
+  return { sign: sign!, page: { id: id!, key } };
 }
 
 const isKey = (v: unknown, bytes: number) => {
@@ -244,6 +262,8 @@ const isKey = (v: unknown, bytes: number) => {
 export const isCard = (c: any): c is Card =>
   !!c && isKey(c.sign, 32) && isKey(c.box, 32) && isKey(c.mb, 32) && isKey(c.token, 16);
 export const isToken = (t: unknown): t is string => isKey(t, 16);
+export const isSecret = (t: unknown): t is string => isKey(t, 32);
+export const isPageRef = (p: any): p is PageRef => !!p && isKey(p.id, 32) && isKey(p.key, 32);
 
 /** İki tarafta da aynı çıkan 40 haneli güvenlik numarası. */
 export function safetyNumber(a: Pick<Card, "sign" | "box">, b: Pick<Card, "sign" | "box">): string {
@@ -300,6 +320,28 @@ export function openSeal(keys: Keys, env: Uint8Array): Message | null {
     return msg;
   } catch {
     return null;
+  }
+}
+
+/* ---------- Profil sayfası ve yorumlar ---------- */
+
+const ofPage = (key: string, what: string, bytes: number) => hkdf(sha512, unb64(key), utf8("perde-page-v1"), utf8(what), bytes);
+export const pageLock = (p: PageRef) => ofPage(p.key, "lock", 32);
+/** Sayfayı ve altındaki yorumları isterken gösterilen geçiş. Takipçi çıkarılınca anahtarla birlikte değişir. */
+export const passOf = (p: PageRef) => b64(ofPage(p.key, "pass", 16));
+
+/** Beğeniyi ya da yorumu geri alma kodu. Kasadan türer: saklamak gerekmez, her cihazda aynı çıkar. */
+export const markOf = (k: Keys, what: "like" | "say", id: string) => b64(hkdf(sha512, k.vault, utf8("perde-mark-v1"), utf8(`${what}\n${id}`), 16));
+
+/** İmzanın ne için atıldığı imzaya girer; biri öbürünün yerine kullanılamaz. */
+type Purpose = "post" | "page" | "say";
+const purpose = (what: Purpose, text: string) => utf8(`perde-${what}-v1\n${text}`);
+export const signText = (k: Keys, what: Purpose, text: string) => b64(nacl.sign.detached(purpose(what, text), k.sign.secretKey));
+export function isSigned(by: string, what: Purpose, text: string, sig: unknown): boolean {
+  try {
+    return verifyDetached(purpose(what, text), unb64(sig as string), unb64(by));
+  } catch {
+    return false;
   }
 }
 
