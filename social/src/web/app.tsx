@@ -94,6 +94,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     let paid = 0;
     let synced = 0;
     let stop = false;
+    let busy = false;
     let timer: ReturnType<typeof setTimeout>;
     /** Süre dolduysa kilitler; dönüşte ilk dokunuş süreyi yenileyemesin diye her olayda bakılır. */
     const idle = () => {
@@ -102,7 +103,9 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       return over;
     };
     const loop = async () => {
-      if (idle()) return;
+      if (busy || idle()) return;
+      busy = true;
+      clearTimeout(timer);
       if (!document.hidden || Date.now() - synced > POLL_HIDDEN) {
         synced = Date.now();
         await c.sync().catch(() => {});
@@ -113,9 +116,12 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
         }
       }
       redraw((n) => n + 1); // göreli zamanlar
+      busy = false;
       if (!stop) timer = setTimeout(loop, POLL);
     };
     void loop();
+    // Uygulamaya dönünce ya da bağlantı gelince sıradaki turu beklemeden bakılır.
+    const wake = () => void (document.hidden || loop());
     const touch = () => void (idle() || (last = Date.now()));
     const pop = (e: PopStateEvent) => show(places.current.get(e.state?.n ?? 0) ?? ["feed"]);
     const hash = () => {
@@ -124,7 +130,8 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     const events = ["pointerdown", "keydown", "scroll"] as const;
     events.forEach((e) => addEventListener(e, touch, { passive: true }));
     addEventListener("focus", idle);
-    document.addEventListener("visibilitychange", idle);
+    document.addEventListener("visibilitychange", wake);
+    addEventListener("online", wake);
     addEventListener("hashchange", hash);
     addEventListener("popstate", pop);
     return () => {
@@ -132,7 +139,8 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       clearTimeout(timer);
       events.forEach((e) => removeEventListener(e, touch));
       removeEventListener("focus", idle);
-      document.removeEventListener("visibilitychange", idle);
+      document.removeEventListener("visibilitychange", wake);
+      removeEventListener("online", wake);
       removeEventListener("hashchange", hash);
       removeEventListener("popstate", pop);
     };

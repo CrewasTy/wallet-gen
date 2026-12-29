@@ -123,19 +123,20 @@ export function People({ c, s, go, back }: Props) {
 /** Tanınmayan birinden gelen istek. Kabul etmeden önce neyin doğrulanmadığı söylenir. */
 function Guest({ c, s, id, onClose }: { c: Client; s: S.State; id: string; onClose: () => void }) {
   const { name } = S.get(s.contacts, id)!;
+  const twin = S.namesake(s, id, name);
   const [block, setBlock] = useState(false);
   const t = useTask();
   const run = async (fn: () => unknown) => (await t.run(fn)) && onClose();
   if (block) return <Block c={c} id={id} name={name} onClose={onClose} />;
   return (
     <Modal title={`${name} seni eklemek istiyor`} onClose={onClose}>
-      {S.namesake(s, id, name) && <p class="note alarm"><strong>Dikkat:</strong> {name} adında bir arkadaşın zaten var ve bu o hesap değil. Kabul etmeden önce arkadaşına başka bir yoldan sor.</p>}
+      {twin && <p class="note alarm"><strong>Dikkat:</strong> {name} adında bir arkadaşın zaten var ve bu o hesap değil. Kabul etmeden önce arkadaşına başka bir yoldan sor.</p>}
       <p>Bu adı kendisi yazdı, biz doğrulayamayız. Böyle bir istek beklemiyorsan reddet; reddettiğini öğrenmez.</p>
       <p class="meta">Kabul edersen yeni paylaşımlarını görür ve sana yazabilir. Kimseye kelimelerini, parolanı ya da onay kodunu verme.</p>
       <ErrorLine text={t.error} />
       <div class="stack">
-        <button type="button" class="primary" disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => S.accept(st, k, id)))}>Kabul et</button>
-        <button type="button" disabled={t.busy} onClick={() => run(() => c.mutate((st) => S.removeContact(st, id)))}>Reddet</button>
+        <button type="button" class={twin ? "" : "primary"} disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => S.accept(st, k, id)))}>{twin ? "Yine de kabul et" : "Kabul et"}</button>
+        <button type="button" class={twin ? "primary" : ""} disabled={t.busy} onClick={() => run(() => c.mutate((st) => S.removeContact(st, id)))}>Reddet</button>
         <button type="button" class="danger" onClick={() => setBlock(true)}>Engelle</button>
         <button type="button" class="quiet" onClick={onClose}>Sonra karar vereceğim</button>
       </div>
