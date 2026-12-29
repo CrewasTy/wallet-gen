@@ -53,13 +53,13 @@ export class Client {
     return { phone, ...((await res.json()) as { ticket: string; backup: string | null }) };
   }
 
-  /** `backup`: kurtarma ifadesinin parolayla şifrelenmiş hali; yeni cihazda telefonla girişi sağlar. */
-  static async create(phrase: string, name: string, t: Ticket, backup: string, privacy: Partial<Privacy> = {}, origin = "") {
+  /** `t` yoksa hesap numarasız açılır. `backup`: kurtarma ifadesinin parolayla şifrelenmiş hali; yeni cihazda telefonla girişi sağlar. */
+  static async create(phrase: string, name: string, t: Ticket | null, backup: string, privacy: Partial<Privacy> = {}, origin = "") {
     const c = new Client(phrase, origin);
-    c.state = newState(name, t.phone);
+    c.state = newState(name, t?.phone);
     c.state.privacy = { ...c.state.privacy, ...privacy, u: Date.now() };
     c.dirty = true;
-    await c.bindPhone(t, backup);
+    if (t) await c.bindPhone(t, backup);
     await c.exclusive(() => c.persist());
     return c;
   }
@@ -86,7 +86,7 @@ export class Client {
   /** Parolayı değiştirir ve cihazda saklanacak yeni şifreli anahtarı döner. */
   async changePassword(password: string): Promise<string> {
     const backup = await lockWithPassword(this.phrase, password);
-    await this.signed("PUT", "/api/phone/backup", utf8(JSON.stringify({ backup })));
+    if (this.state.me.phone) await this.signed("PUT", "/api/phone/backup", utf8(JSON.stringify({ backup })));
     return backup;
   }
 

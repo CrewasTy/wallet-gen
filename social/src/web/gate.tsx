@@ -3,19 +3,26 @@ import { useState } from "preact/hooks";
 import { Client, type Ticket } from "../client";
 import { createPhrase, isPhrase, lockWithPassword, normalizePhrase, unlockWithPassword } from "../crypto";
 import { MAX_NAME } from "../state";
+import { hasWallet, removeWallet } from "../wallet";
+import { MakePhrase } from "./words";
 import { Confirm, ErrorLine, PhoneSteps, useTask } from "./ui";
 
 const STORE = "perde.key";
 export const deviceKey = () => localStorage.getItem(STORE) ?? "";
 export const hasDeviceKey = () => localStorage.getItem(STORE) !== null;
-export const wipeDevice = () => localStorage.removeItem(STORE);
+export const wipeDevice = () => {
+  localStorage.removeItem(STORE);
+  removeWallet();
+};
+export const walletWarning = () =>
+  hasWallet() ? " Bu cihazdaki cüzdan da silinir: cüzdan kelimelerini saklamadıysan içindeki para kalıcı olarak kaybolur." : "";
 
 export const saveDevice = (box: string) => localStorage.setItem(STORE, box);
 
 export const MIN_PASSWORD = 10;
 
 export function Gate({ onOpen, invited }: { onOpen: (c: Client) => void; invited: boolean }) {
-  const [view, setView] = useState<"welcome" | "phone" | "restore" | "unlock">(hasDeviceKey() ? "unlock" : "welcome");
+  const [view, setView] = useState<"welcome" | "phone" | "words" | "restore" | "unlock">(hasDeviceKey() ? "unlock" : "welcome");
   return (
     <div class="gate">
       <div class="drape" aria-hidden="true" />
@@ -28,11 +35,13 @@ export function Gate({ onOpen, invited }: { onOpen: (c: Client) => void; invited
             {invited && <p class="note">Bir davet bağlantısıyla geldin. Hesabını açınca davet seni bekliyor olacak.</p>}
             <div class="stack">
               <button type="button" class="primary" onClick={() => setView("phone")}>Telefon numaranla başla</button>
-              <button type="button" onClick={() => setView("restore")}>Kurtarma ifadem var</button>
+              <button type="button" onClick={() => setView("words")}>Numarasız, kelimelerle aç</button>
+              <button type="button" class="quiet" onClick={() => setView("restore")}>Hesabım var, kelimelerimle gir</button>
             </div>
           </>
         )}
         {view === "phone" && <Phone onOpen={onOpen} back={() => setView("welcome")} />}
+        {view === "words" && <Words onOpen={onOpen} back={() => setView("welcome")} />}
         {view === "restore" && <Restore onOpen={onOpen} back={() => setView("welcome")} />}
         {view === "unlock" && <Unlock onOpen={onOpen} forget={() => (wipeDevice(), setView("welcome"))} />}
       </main>
@@ -62,6 +71,20 @@ function Phone({ onOpen, back }: { onOpen: (c: Client) => void; back: () => void
     );
   if (ticket.backup && !fresh) return <Login backup={ticket.backup} onOpen={onOpen} startOver={() => setFresh(true)} />;
   return <Create ticket={ticket} onOpen={onOpen} />;
+}
+
+function Words({ onOpen, back }: { onOpen: (c: Client) => void; back: () => void }) {
+  const [phrase, setPhrase] = useState("");
+  if (phrase) return <Create phrase={phrase} onOpen={onOpen} />;
+  return (
+    <>
+      <h1>Hesabının kelimeleri</h1>
+      <MakePhrase
+        intro="Hesabın bu kelimelerdir. Kâğıda yaz ve sakla: kaybedersen kimse geri getiremez, gören herkes hesabına girebilir."
+        onDone={setPhrase} onBack={back}
+      />
+    </>
+  );
 }
 
 function Login({ backup, onOpen, startOver }: { backup: string; onOpen: (c: Client) => void; startOver: () => void }) {
@@ -105,7 +128,7 @@ function Login({ backup, onOpen, startOver }: { backup: string; onOpen: (c: Clie
   );
 }
 
-function Create({ ticket, onOpen }: { ticket: Ticket; onOpen: (c: Client) => void }) {
+function Create({ ticket, phrase: given, onOpen }: { ticket?: Ticket; phrase?: string; onOpen: (c: Client) => void }) {
   const [name, setName] = useState("");
   const [pw, setPw] = useState("");
   const [findable, setFindable] = useState(false);
@@ -116,9 +139,9 @@ function Create({ ticket, onOpen }: { ticket: Ticket; onOpen: (c: Client) => voi
         e.preventDefault();
         void t.run(async () => {
           if (!name.trim()) throw new Error("Bir ad yaz.");
-          const phrase = createPhrase();
+          const phrase = given ?? createPhrase();
           const box = await lockWithPassword(phrase, pw);
-          const c = await Client.create(phrase, name.trim(), ticket, box, { findable });
+          const c = await Client.create(phrase, name.trim(), ticket ?? null, box, { findable });
           saveDevice(box);
           onOpen(c);
         });
@@ -131,11 +154,15 @@ function Create({ ticket, onOpen }: { ticket: Ticket; onOpen: (c: Client) => voi
         <small>Takma ad olabilir. Yalnızca arkadaşların ve istek gönderdiğin kişiler görür.</small>
       </label>
       <PasswordField value={pw} onChange={setPw} />
-      <label class="check">
-        <input type="checkbox" checked={findable} onChange={(e) => setFindable(e.currentTarget.checked)} />
-        Numaramı bilenler beni bulabilsin
-      </label>
-      <p class="meta">Parolanı unutursan hesabını yalnızca 12 kelimelik kurtarma ifaden açar. Girişten sonra Ayarlar'dan alıp sakla.</p>
+      {ticket && (
+        <>
+          <label class="check">
+            <input type="checkbox" checked={findable} onChange={(e) => setFindable(e.currentTarget.checked)} />
+            Numaramı bilenler beni bulabilsin
+          </label>
+          <p class="meta">Parolanı unutursan hesabını yalnızca kurtarma kelimelerin açar. Girişten sonra Ayarlar'dan alıp sakla.</p>
+        </>
+      )}
       <ErrorLine text={t.error} />
       <button class="primary" disabled={t.busy}>{t.busy ? "Hesap açılıyor…" : "Hesabı aç"}</button>
     </form>
@@ -151,7 +178,7 @@ function Restore({ onOpen, back }: { onOpen: (c: Client) => void; back: () => vo
       onSubmit={(e) => {
         e.preventDefault();
         void t.run(async () => {
-          if (!isPhrase(phrase)) throw new Error("Bu 12 kelime geçerli bir kurtarma ifadesi değil. Yazımı ve sırayı kontrol et.");
+          if (!isPhrase(phrase)) throw new Error("Bu kelimeler geçerli bir kurtarma ifadesi değil. Yazımı ve sırayı kontrol et.");
           const c = await Client.open(normalizePhrase(phrase));
           // Numara artık bu hesaba bağlı değilse parola yalnızca bu cihazda geçerli olur.
           saveDevice(await c.changePassword(pw).catch(() => lockWithPassword(c.phrase, pw)));
@@ -161,7 +188,7 @@ function Restore({ onOpen, back }: { onOpen: (c: Client) => void; back: () => vo
     >
       <h1>Hesabını geri getir</h1>
       <label>
-        12 kelimelik kurtarma ifaden
+        12 ya da 15 kelimen
         <textarea rows={3} autocomplete="off" autocapitalize="none" spellcheck={false} required value={phrase} onInput={(e) => setPhrase(e.currentTarget.value)} />
       </label>
       <PasswordField label="Bu cihaz için parola" value={pw} onChange={setPw} />
@@ -203,7 +230,7 @@ function Unlock({ onOpen, forget }: { onOpen: (c: Client) => void; forget: () =>
       {ask && (
         <Confirm
           title="Hesap bu cihazdan kaldırılsın mı?"
-          body="Hesabın silinmez. Geri dönmek için telefon numaran ve parolan ya da kurtarma ifaden gerekir."
+          body={`Hesabın silinmez. Geri dönmek için kurtarma kelimelerin, numaran kayıtlıysa numaran ve parolan gerekir.${walletWarning()}`}
           action="Cihazdan kaldır"
           onConfirm={forget}
           onClose={() => setAsk(false)}

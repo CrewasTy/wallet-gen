@@ -3,9 +3,12 @@ import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type { Client, Ticket } from "../client";
 import { type Card, decodeInvite, encodeInvite, lockWithPassword, newId, safetyNumber, unlockWithPassword } from "../crypto";
 import * as S from "../state";
-import { Gate, PasswordField, deviceKey, saveDevice, wipeDevice } from "./gate";
+import { relockWallet } from "../wallet";
+import { Gate, PasswordField, deviceKey, saveDevice, walletWarning, wipeDevice } from "./gate";
 import { prepareImage } from "./image";
 import { Avatar, Confirm, CopyButton, Days, ErrorLine, Modal, PhoneSteps, ago, left, useTask } from "./ui";
+import { WalletView } from "./wallet-view";
+import { Phrase } from "./words";
 
 const POLL = 4000;
 
@@ -19,7 +22,7 @@ const takeInvite = () => {
 };
 takeInvite();
 
-type Tab = "feed" | "chats" | "people" | "settings";
+type Tab = "feed" | "chats" | "people" | "wallet" | "settings";
 type Go = (tab: Tab, peer?: string) => void;
 interface Props {
   c: Client;
@@ -27,8 +30,8 @@ interface Props {
   go: Go;
 }
 
-function App() {
-  const [client, setClient] = useState<Client | null>(null);
+function App({ initial = null }: { initial?: Client | null }) {
+  const [client, setClient] = useState<Client | null>(initial);
   const [covered, setCovered] = useState(false);
 
   // Pencere odağı kaybedince ya da uygulama arka plana geçince perde iner.
@@ -112,6 +115,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
         {item("feed", "Akış")}
         {item("chats", "Mesajlar", mail)}
         {item("people", "Kişiler", waiting)}
+        {item("wallet", "Cüzdan")}
         {item("settings", "Ayarlar")}
       </nav>
       <main>
@@ -119,6 +123,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
         {tab === "feed" && <Feed {...p} />}
         {tab === "chats" && (peer ? <Chat key={peer} {...p} peer={peer} /> : <Chats {...p} />)}
         {tab === "people" && <People {...p} />}
+        {tab === "wallet" && <WalletView vault={c.keys.vault} />}
         {tab === "settings" && <Settings {...p} lock={lock} />}
       </main>
     </div>
@@ -596,7 +601,7 @@ function Settings({ c, s, lock }: Props & { lock: () => void }) {
   const save = (patch: Parameters<Client["setPrivacy"]>[0]) => void priv.run(() => c.setPrivacy(patch));
   const toggle = (key: "findable" | "showPhone" | "lastSeen" | "readReceipts" | "requests", label: string, hint: string) => (
     <label class="setting">
-      <input type="checkbox" checked={s.privacy[key]} disabled={priv.busy} onChange={(e) => save({ [key]: e.currentTarget.checked })} />
+      <input type="checkbox" checked={s.privacy[key]} disabled={priv.busy || (!s.me.phone && (key === "findable" || key === "showPhone"))} onChange={(e) => save({ [key]: e.currentTarget.checked })} />
       <span>{label}<small>{hint}</small></span>
     </label>
   );
@@ -630,14 +635,14 @@ function Settings({ c, s, lock }: Props & { lock: () => void }) {
         <h2>Telefon ve parola</h2>
         <p>{s.me.phone || "Numara bağlı değil"}</p>
         <div class="row">
-          <button type="button" onClick={() => setAsk("phone")}>Numarayı değiştir</button>
+          <button type="button" onClick={() => setAsk("phone")}>{s.me.phone ? "Numarayı değiştir" : "Numara ekle"}</button>
           <button type="button" onClick={() => setAsk("password")}>Parolayı değiştir</button>
         </div>
       </section>
       <section class="panel">
         <h2>Kurtarma ifadesi</h2>
-        <p>Parolanı unutursan hesabını yalnızca bu 12 kelime açar. Kâğıda yaz, kimseyle paylaşma.</p>
-        {show && <ol class="phrase">{c.phrase.split(" ").map((w) => <li key={w}>{w}</li>)}</ol>}
+        <p>Parolanı unutursan hesabını yalnızca bu kelimeler açar. Kâğıda yaz, kimseyle paylaşma.</p>
+        {show && <Phrase phrase={c.phrase} />}
         <div class="row"><button type="button" onClick={() => setShow(!show)}>{show ? "Gizle" : "Göster"}</button></div>
       </section>
       <section class="panel">
@@ -662,12 +667,12 @@ function Settings({ c, s, lock }: Props & { lock: () => void }) {
       {ask === "phone" && <PhoneDialog c={c} onClose={() => setAsk(undefined)} />}
       {ask === "device" && (
         <Confirm title="Hesap bu cihazdan kaldırılsın mı?" action="Cihazdan kaldır" onClose={() => setAsk(undefined)}
-          body="Geri dönmek için telefon numaran ve parolan ya da kurtarma ifaden gerekir."
+          body={`Geri dönmek için kurtarma kelimelerin, numaran kayıtlıysa numaran ve parolan gerekir.${walletWarning()}`}
           onConfirm={() => (wipeDevice(), lock())} />
       )}
       {ask === "account" && (
         <Confirm title="Hesabın kalıcı olarak silinsin mi?" action="Kalıcı olarak sil" onClose={() => setAsk(undefined)}
-          body="Bu işlem geri alınamaz. Kurtarma ifaden de artık işe yaramaz."
+          body={`Bu işlem geri alınamaz. Kurtarma kelimelerin de artık işe yaramaz.${walletWarning()}`}
           onConfirm={async () => {
             await c.deleteAccount();
             wipeDevice();
@@ -703,7 +708,9 @@ function PasswordDialog({ c, onClose }: { c: Client; onClose: () => void }) {
         e.preventDefault();
         const ok = await t.run(async () => {
           await checkPassword(old);
+          const relock = await relockWallet(old, pw);
           saveDevice(await c.changePassword(pw));
+          relock();
         });
         if (ok) onClose();
       }}>
@@ -724,7 +731,7 @@ function PhoneDialog({ c, onClose }: { c: Client; onClose: () => void }) {
   const [pw, setPw] = useState("");
   const t = useTask();
   return (
-    <Modal title="Numarayı değiştir" onClose={onClose}>
+    <Modal title={c.state.me.phone ? "Numarayı değiştir" : "Numara ekle"} onClose={onClose}>
       {!ticket && <PhoneSteps onTicket={setTicket} onBack={onClose} />}
       {ticket && (
         <form onSubmit={async (e) => {
@@ -745,4 +752,4 @@ function PhoneDialog({ c, onClose }: { c: Client; onClose: () => void }) {
   );
 }
 
-render(<App />, document.getElementById("app")!);
+export const start = (initial?: Client) => render(<App initial={initial} />, document.getElementById("app")!);

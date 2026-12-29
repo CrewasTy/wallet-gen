@@ -1,37 +1,23 @@
 @import "@fontsource-variable/schibsted-grotesk";
 
 :root {
-  --bg: #f3f4f2;
-  --panel: #ffffff;
-  --ink: #1c1a1e;
-  --soft: #625d66;
-  --line: #d8d6da;
-  --field: #8c8790;
-  --accent: #6b1f3d;
-  --on-accent: #ffffff;
-  --tint: #f3e4ea;
-  --danger: #a3241c;
-  --fold-a: #6b1f3d;
-  --fold-b: #48122a;
-  --fold-c: #812c4d;
+  color-scheme: light dark;
+  --bg: light-dark(#f3f4f2, #161417);
+  --panel: light-dark(#ffffff, #201d22);
+  --ink: light-dark(#1c1a1e, #eeeaf0);
+  --soft: light-dark(#625d66, #aaa3ae);
+  --line: light-dark(#d8d6da, #37323a);
+  --field: light-dark(#8c8790, #7b747f);
+  --accent: light-dark(#6b1f3d, #f0a3bf);
+  --on-accent: light-dark(#ffffff, #36081c);
+  --tint: light-dark(#f3e4ea, #3b2230);
+  --danger: light-dark(#a3241c, #ff9b8f);
+  --fold-a: light-dark(#6b1f3d, #4d1830);
+  --fold-b: light-dark(#48122a, #2d0b1b);
+  --fold-c: light-dark(#812c4d, #612441);
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #161417;
-    --panel: #201d22;
-    --ink: #eeeaf0;
-    --soft: #aaa3ae;
-    --line: #37323a;
-    --field: #7b747f;
-    --accent: #f0a3bf;
-    --on-accent: #36081c;
-    --tint: #3b2230;
-    --danger: #ff9b8f;
-    --fold-a: #4d1830;
-    --fold-b: #2d0b1b;
-    --fold-c: #612441;
-  }
-}
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
 body {
@@ -125,8 +111,8 @@ nav [aria-current] { background: var(--tint); color: var(--accent); font-weight:
 .badge { min-width: 1.375rem; padding: 0 0.375rem; border-radius: 99px; background: var(--accent); color: var(--on-accent); font-size: 0.8125rem; line-height: 1.375rem; text-align: center; font-variant-numeric: tabular-nums; }
 
 .composer, .panel { display: grid; gap: 0.75rem; padding: 1.25rem; border-radius: 12px; background: var(--panel); border: 1px solid var(--line); }
-section:not(.panel, .thread) { display: grid; gap: 0.5rem; justify-items: start; }
-section:not(.panel, .thread) > .person { justify-self: stretch; }
+section:not(.panel, .thread, .balance) { display: grid; gap: 0.5rem; justify-items: start; }
+section:not(.panel, .thread, .balance) > .person { justify-self: stretch; }
 .composer textarea { border-color: transparent; padding: 0; background: none; font-size: 1.125rem; }
 .composer textarea:focus-visible { outline-offset: 6px; }
 .preview img { max-width: 100%; max-height: 16rem; border-radius: 8px; display: block; }
@@ -166,7 +152,7 @@ dialog::backdrop { background: rgb(20 8 14 / 0.55); }
   .shell > main { padding: 1.25rem 0 6rem; }
   nav { position: fixed; inset: auto 0 0; z-index: 1; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0; padding: 0.375rem 0.375rem calc(0.375rem + env(safe-area-inset-bottom)); background: var(--panel); border-top: 1px solid var(--line); }
   nav .wordmark { display: none; }
-  nav button { justify-content: center; gap: 0.375rem; padding: 0 0.25rem; font-size: 0.9375rem; }
+  nav button { justify-content: center; gap: 0.25rem; padding: 0 0.125rem; font-size: 0.875rem; }
   .chat { height: calc(100dvh - 6.5rem - env(safe-area-inset-bottom)); }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -178,3 +164,28 @@ dialog::backdrop { background: rgb(20 8 14 / 0.55); }
 a { color: var(--accent); }
 .chat header select { width: 9rem; }
 .chat header small { white-space: nowrap; }
+
+.flow, .gate-panel .flow { display: grid; gap: 1rem; }
+.segments { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.segments legend { margin-bottom: 0.375rem; }
+.segments label { display: flex; align-items: center; gap: 0.5rem; min-height: 2.75rem; padding: 0 1rem; border: 1px solid var(--field); border-radius: 8px; cursor: pointer; }
+.segments label:has(:checked) { background: var(--tint); border-color: var(--accent); color: var(--accent); }
+.segments input { accent-color: var(--accent); width: 1.125rem; height: 1.125rem; min-height: 0; padding: 0; }
+
+.balance { display: grid; gap: 0.75rem; padding: 1.5rem; border-radius: 12px; background: var(--fold-b); color: #fff; }
+.balance button, .balance select { background: transparent; border-color: rgb(255 255 255 / 0.55); color: #fff; }
+.balance button:hover:enabled { background: rgb(255 255 255 / 0.14); }
+.balance option { color: #1c1a1e; background: #fff; }
+.balance :focus-visible { outline-color: #fff; }
+.amount { font-size: clamp(2.25rem, 1.5rem + 3.5vw, 3.25rem); font-weight: 750; line-height: 1.1; letter-spacing: -0.03em; overflow-wrap: anywhere; }
+.amount span { font-size: 1.125rem; font-weight: 550; letter-spacing: 0; }
+.address { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 0.9375rem; overflow-wrap: anywhere; }
+.qr { width: min(14rem, 100%); justify-self: center; background: #fff; fill: #1c1a1e; border-radius: 8px; }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0.5rem 1rem; margin: 0; }
+dt { color: var(--soft); }
+dd { margin: 0; }
+.composer select { width: 9.75rem; }
+@media (max-width: 48rem) {
+  nav button { position: relative; }
+  nav .badge { position: absolute; top: 0; right: 0.125rem; min-width: 1.125rem; padding: 0 0.25rem; font-size: 0.75rem; line-height: 1.125rem; }
+}

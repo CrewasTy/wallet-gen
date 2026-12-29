@@ -5,6 +5,7 @@ import {
   seal, unlock, unlockWithPassword, utf8, newId,
 } from "../src/crypto";
 import * as S from "../src/state";
+import * as W from "../src/wallet";
 import { startServer } from "../src/server";
 
 const sms = new Map<string, string>();
@@ -367,4 +368,70 @@ test("kasa dolunca başkalarının en eski içeriği gider, kendi içeriğin kal
   expect(S.get(s.posts, "mine")).toBeDefined();
   expect(S.get(s.posts, "o0")).toBeUndefined();
   expect(S.get(s.posts, "o49")).toBeDefined();
+});
+
+test("numarasız hesap: 12 ya da 15 kelime, sonradan numara eklenebilir", async () => {
+  for (const n of [12, 15] as const) {
+    const phrase = createPhrase(n);
+    expect(phrase.split(" ")).toHaveLength(n);
+    const c = await Client.create(phrase, "Numarasız", null, "", {}, srv.url);
+    expect((await Client.open(phrase, srv.url)).state.me).toMatchObject({ name: "Numarasız", phone: "" });
+    await c.changePassword("baska parola 1");
+    await expect(c.findByPhone("+905320000001")).rejects.toThrow("kendi numaranı");
+    const phone = nextPhone();
+    await c.changePhone(await confirm(phone), await backupOf(phrase));
+    expect((await confirm(phone)).backup).not.toBeNull();
+  }
+});
+
+test("cüzdan: adres MetaMask ile aynı, anahtar parolayla kilitli, sunucu yalnızca izinli çağrıları geçirir", async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v), removeItem: (k: string) => void mem.delete(k),
+  };
+  // Hardhat ve Foundry'nin herkesçe bilinen test ifadesi
+  const known = "test test test test test test test test test test test junk";
+  const vault = deriveKeys(createPhrase()).vault;
+  const view = await W.storeWallet(known, PASS, vault);
+  expect(view.address).toBe("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
+  expect([...mem.values()].join()).not.toContain("junk");
+  expect([...mem.values()].join()).not.toContain(view.address);
+  expect(W.loadView(vault)).toEqual(view);
+  await expect(W.openWallet("yanlış")).rejects.toThrow("yanlış");
+  (await W.relockWallet(PASS, "yeni parola 1"))();
+  expect(await W.openWallet("yeni parola 1")).toBe(known);
+  await expect(W.storeWallet("test test", PASS, vault)).rejects.toThrow("geçerli");
+  expect(W.show(1_500_000_000_000_000_000n)).toBe("1,5");
+  expect(W.show(1n)).toBe("<0,000001");
+
+  const calls: any[] = [];
+  const reply: Record<string, unknown> = {
+    eth_chainId: "0x539", eth_getBalance: "0xde0b6b3a7640000", eth_getTransactionCount: "0x0", eth_maxPriorityFeePerGas: "0x3b9aca00",
+    eth_getBlockByNumber: { baseFeePerGas: "0x3b9aca00" }, eth_estimateGas: "0x5208",
+  };
+  const node = Bun.serve({ port: 0, async fetch(r) {
+    const q = (await r.json()) as any;
+    calls.push(q);
+    return Response.json(q.method in reply ? { result: reply[q.method] } : { error: { message: "nonce too low" } });
+  } });
+  const s2 = await startServer({ web: false, rpc: { 1337: `http://127.0.0.1:${node.port}` } });
+  const net = new W.ChainClient(s2.url);
+  const [chain] = await net.chains();
+  const to = "0x70997970C51812dc3A010C7d01b50e0d17dc79C8";
+  await expect(net.prepare(chain!, view.address, to.replace("7099", "7098"), "1")).rejects.toThrow("geçersiz"); // sağlama toplamı bozuk
+  await expect(net.prepare(chain!, view.address, to, "1")).rejects.toThrow("ağ ücretine");
+  await expect(net.prepare(chain!, view.address, to, "2")).rejects.toThrow("yetersiz");
+  await expect(net.prepare(chain!, view.address, to, "1e3")).rejects.toThrow("sayı");
+  const d = await net.prepare(chain!, view.address, to, "0,25");
+  const log: W.SentTx[] = [];
+  await expect(net.send(d, view.address, "yeni parola 1", (t) => log.push(t))).rejects.toThrow("nonce too low");
+  expect(log.map((t) => t.status)).toEqual(["pending", "failed"]);
+  reply.eth_chainId = "0x1";
+  await expect(net.prepare(chain!, view.address, to, "0,25")).rejects.toThrow("yanlış ağa");
+  const bad = await fetch(`${s2.url}/api/rpc/1337`, { method: "POST", body: JSON.stringify({ method: "eth_accounts", params: [] }) });
+  expect(bad.status).toBe(400);
+  expect((await fetch(`${s2.url}/api/rpc/1`, { method: "POST", body: "{}" })).status).toBe(404);
+  expect(calls.some((c) => c.method === "eth_accounts")).toBe(false);
+  s2.stop();
+  node.stop(true);
 });

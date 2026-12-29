@@ -22,6 +22,12 @@ const TICKET_TTL = 30 * 60_000;
 const FINDS_PER_DAY = 30;
 const NEVER = 9_999_999;
 
+/** Cüzdanın ihtiyaç duyduğu çağrılar; gerisi geçirilmez. */
+const RPC_METHODS = new Set([
+  "eth_chainId", "eth_getBalance", "eth_getTransactionCount", "eth_getBlockByNumber", "eth_maxPriorityFeePerGas",
+  "eth_estimateGas", "eth_sendRawTransaction", "eth_getTransactionReceipt",
+]);
+
 export type SendSms = (phone: string, text: string) => Promise<void> | void;
 
 class HttpError extends Error {
@@ -52,6 +58,8 @@ export interface ServerOptions {
   /** IP başına dakikalık istek sınırı. */
   rateLimit?: number;
   web?: boolean;
+  /** Zincir kimliği -> Ethereum düğümünün adresi. İstekler buradan geçer; düğüm kullanıcının IP'sini görmez. */
+  rpc?: Record<number, string>;
   /** Verilmezse kod istekleri "SMS ayarlı değil" hatası döner. */
   sendSms?: SendSms;
   /** Telefon özetlerinin anahtarı. Verilmezse üretilip veritabanında saklanır. */
@@ -175,7 +183,7 @@ export async function startServer(o: ServerOptions = {}) {
   };
 
   const api = async (req: Request, path: string, ip: string): Promise<Response> => {
-    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
+    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|rpc))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
     const id = path.split("/")[3] ?? "";
     throttle(req, ip, route === "POST /api/blob" ? 10 : 1);
 
@@ -220,6 +228,27 @@ export async function startServer(o: ServerOptions = {}) {
           .run(days ? today() + days : NEVER, id, b64(sha256(utf8(req.headers.get("x-delete") ?? ""))));
         if (!changes) throw new HttpError(404, "Görsel artık yok.");
         return Response.json({ ok: true });
+      }
+
+      /* --- Cüzdan ağı --- */
+      case "GET /api/chains":
+        return Response.json(Object.keys(o.rpc ?? {}).map(Number));
+      case "POST /api/rpc/:id": {
+        const url = Object.hasOwn(o.rpc ?? {}, id) ? o.rpc![Number(id)] : undefined;
+        if (!url) throw new HttpError(404, "Bu ağ sunucuda açık değil.");
+        const { method, params } = json(await readBody(req, 16 * 1024));
+        if (!RPC_METHODS.has(String(method)) || !Array.isArray(params)) throw new HttpError(400, "Geçersiz istek.");
+        try {
+          const res = await fetch(url, {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }), signal: AbortSignal.timeout(15_000),
+          });
+          const r = (await res.json()) as { result?: unknown; error?: { message?: string } };
+          if (r.error) return Response.json({ rpcError: String(r.error.message ?? "bilinmeyen hata").slice(0, 300) });
+          return Response.json({ result: r.result });
+        } catch {
+          throw new HttpError(502, "Ethereum ağına ulaşılamadı.");
+        }
       }
 
       /* --- Telefon onayı --- */
@@ -311,8 +340,10 @@ export async function startServer(o: ServerOptions = {}) {
           hash = JSON.parse(new TextDecoder().decode(body)).tokenHash;
         } catch {}
         if (typeof hash !== "string" || !/^[\w-]{43}$/.test(hash)) throw new HttpError(400, "Geçersiz istek.");
-        known(mb); // kutu yalnızca telefon onayıyla açılır
+        // Numarasız hesap da açılabilir; toplu üretimi yavaşlatmak için pahalı sayılır.
+        if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(mb)) throttle(req, ip, 60);
         db.transaction(() => {
+          db.query("INSERT INTO mailbox (id, day) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day").run(mb, today());
           // Eski anahtar kısa süre daha geçerli kalır: iki arkadaş aynı anda yenilerse birbirine ulaşabilsin.
           db.query("UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ?").run(today() + TOKEN_GRACE_DAYS, mb, hash);
           db.query("INSERT INTO token (mb, hash, exp) VALUES (?, ?, NULL) ON CONFLICT DO UPDATE SET exp = NULL").run(mb, hash);
@@ -434,13 +465,20 @@ if (import.meta.main) {
     : SMS_DEV === "1"
       ? (to: string, text: string) => console.log(`[geliştirme SMS'i] ${to}: ${text}`)
       : undefined;
-  if (!sendSms) console.warn("Uyarı: SMS ayarlı değil, kimse kayıt olamaz. SMS_WEBHOOK_URL ver ya da denemek için `bun dev` kullan.");
+  if (!sendSms) console.warn("Uyarı: SMS ayarlı değil, telefonla kayıt kapalı; yalnızca kelimelerle hesap açılabilir. SMS_WEBHOOK_URL ver ya da denemek için `bun dev` kullan.");
   const s = await startServer({
     port: Number(process.env.PORT ?? 3000),
     hostname: process.env.HOST ?? "127.0.0.1",
     db: process.env.DB ?? "perde.sqlite",
     sendSms,
     pepper: process.env.PHONE_PEPPER,
+    rpc: Object.fromEntries(
+      Object.entries({
+        11155111: process.env.RPC_SEPOLIA_URL ?? "https://ethereum-sepolia-rpc.publicnode.com",
+        1: process.env.RPC_MAINNET_URL,
+        1337: process.env.RPC_LOCAL_URL,
+      }).filter((e): e is [string, string] => !!e[1]),
+    ),
     trustProxy: process.env.TRUST_PROXY === "1",
   });
   console.log(`Perde çalışıyor: ${s.url}`);

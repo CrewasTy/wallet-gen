@@ -53,7 +53,8 @@ export interface Keys {
   id: string;
 }
 
-export const createPhrase = () => generateMnemonic(wordlist, 128);
+export type WordCount = 12 | 15;
+export const createPhrase = (words: WordCount = 15) => generateMnemonic(wordlist, words === 12 ? 128 : 160);
 export const normalizePhrase = (p: string) => p.normalize("NFKD").trim().toLowerCase().split(/\s+/).join(" ");
 export const isPhrase = (p: string) => validateMnemonic(normalizePhrase(p), wordlist);
 
