@@ -1,6 +1,8 @@
 import type { ComponentChildren } from "preact";
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { encode } from "uqr";
 import { Client, type Ticket } from "../client";
+import { splitLinks } from "../text";
 
 export const errorText = (e: unknown) =>
   e instanceof TypeError ? "Sunucuya ulaşılamadı. Bağlantını kontrol et." : e instanceof Error ? e.message : String(e);
@@ -89,6 +91,34 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
   );
 }
 
+/** Kullanıcı metni. Bağlantının gerçek adresi hep görünür; açılan siteye nereden gelindiği söylenmez. */
+export const Rich = ({ text }: { text: string }) => (
+  <span class="text">
+    {splitLinks(text).map((p, i) => (p.url ? <a key={i} href={p.url} target="_blank" rel="noopener noreferrer">{p.text}</a> : p.text))}
+  </span>
+);
+
+export function Qr({ text, label }: { text: string; label: string }) {
+  const { size, path } = useMemo(() => {
+    const qr = encode(text, { border: 2 });
+    return { size: qr.size, path: qr.data.flatMap((row, y) => row.map((on, x) => (on ? `M${x} ${y}h1v1h-1z` : ""))).join("") };
+  }, [text]);
+  return <svg class="qr" viewBox={`0 0 ${size} ${size}`} role="img" aria-label={label} shape-rendering="crispEdges"><path d={path} /></svg>;
+}
+
+/** Tek seçimlik, yan yana düğmeler. */
+export function Segments<T extends string | number>({ legend, value, options, onChange }: { legend: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
+  const name = useMemo(() => `s${Math.random()}`, []);
+  return (
+    <fieldset>
+      <legend>{legend}</legend>
+      <div class="segments">
+        {options.map(([v, label]) => <label key={v}><input type="radio" name={name} checked={v === value} onChange={() => onChange(v)} />{label}</label>)}
+      </div>
+    </fieldset>
+  );
+}
+
 const rel = new Intl.RelativeTimeFormat("tr", { numeric: "auto" });
 export function ago(ts: number, now = Date.now()) {
   const m = Math.round((ts - now) / 60_000);
@@ -165,6 +195,15 @@ const ICONS = {
   image: "M4 5h16v14H4zM4 16l4.5-4.5 4 4 3-3L20 17M15.5 9h.01",
   people: "M12 11.5a3.75 3.75 0 1 0 0-7.5 3.75 3.75 0 0 0 0 7.5zM4.5 20c.4-4 3.4-6 7.5-6s7.1 2 7.5 6",
   back: "M14.5 5.5 8 12l6.5 6.5",
+  next: "M9.5 5.5 16 12l-6.5 6.5",
+  drop: "M12 3.5c3.6 4.2 5.75 7 5.75 10a5.75 5.75 0 0 1-11.5 0c0-3 2.15-5.8 5.75-10zM9.25 14a2.75 2.75 0 0 0 2.75 2.75",
+  lock: "M6 10.75h12V20H6zM8.75 10.75V8a3.25 3.25 0 0 1 6.5 0v2.75",
+  key: "M15 14a5 5 0 1 0-4.7-3.3L4 17v3h3v-2h2v-2h2l1.3-2.3A5 5 0 0 0 15 14zM16 8.5h.01",
+  eye: "M2.75 12S6 6 12 6s9.25 6 9.25 6S18 18 12 18s-9.25-6-9.25-6zM12 14.75a2.75 2.75 0 1 0 0-5.5 2.75 2.75 0 0 0 0 5.5z",
+  shuffle: "M4 7h3.5l8.5 10H20M4 17h3.5l2.6-3M13.4 10 16 7h4M17.5 4.5 20 7l-2.5 2.5M17.5 14.5 20 17l-2.5 2.5",
+  once: "M12 20.5a8.5 8.5 0 1 1 8.5-8.5M20.5 16v4.5M10.75 9.25 12.5 8v8",
+  check: "M5 12.5 10 17.5 19.5 7",
+  alert: "M12 4.5 21 20H3zM12 10.5v4M12 17.25h.01",
 } as const;
 export const Icon = ({ name }: { name: keyof typeof ICONS }) => (
   <svg class={`icon icon-${name}`} viewBox="0 0 24 24" aria-hidden="true"><path d={ICONS[name]} /></svg>

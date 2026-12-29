@@ -1,13 +1,14 @@
 import { render } from "preact";
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
 import * as S from "../state";
 import { WalletNet } from "../wallet";
 import { Chat, Chats } from "./chats";
 import { Feed } from "./feed";
 import { Gate } from "./gate";
-import { GroupPage, Groups } from "./groups-view";
+import { GroupPage, Groups, todo } from "./groups-view";
 import { link } from "./link";
+import { Wall, applyTheme } from "./look";
 import { People } from "./people";
 import { Settings } from "./settings";
 import { Icon } from "./ui";
@@ -18,7 +19,8 @@ const PAYMENT_POLL = 15_000;
 const net = new WalletNet();
 
 export type Tab = "feed" | "groups" | "chats" | "people" | "wallet" | "settings";
-export type Go = (tab: Tab, id?: string) => void;
+type Place = [Tab, string?];
+export type Go = (...place: Place) => void;
 export interface Props {
   c: Client;
   s: S.State;
@@ -56,11 +58,21 @@ function App({ initial = null }: { initial?: Client | null }) {
 function Home({ c, lock }: { c: Client; lock: () => void }) {
   const [, redraw] = useState(0);
   const [online, setOnline] = useState(true);
-  const [[tab, id], setPlace] = useState<[Tab, string?]>([link.target() ?? "feed"]);
-  const go: Go = (t, i) => {
-    setPlace([t, i]);
+  const [[tab, id], setPlace] = useState<Place>([link.target() ?? "feed"]);
+  // Geri tuşu için: tarayıcı geçmişine yalnızca bir sıra numarası yazılır, nereye gidildiği bellekte kalır.
+  const places = useRef(new Map<number, Place>([[history.state?.n ?? 0, [tab, id]]]));
+  const show = (place: Place) => {
+    setPlace(place);
     scrollTo(0, 0);
   };
+  const go: Go = (...place) => {
+    const n = (history.state?.n ?? 0) + 1;
+    places.current.set(n, place);
+    history.pushState({ n }, "");
+    show(place);
+  };
+  const { theme } = c.state.look;
+  useLayoutEffect(() => applyTheme(theme), [theme]);
 
   useEffect(() => {
     c.onChange = () => redraw((n) => n + 1);
@@ -69,8 +81,14 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     let paid = 0;
     let stop = false;
     let timer: ReturnType<typeof setTimeout>;
+    /** Süre dolduysa kilitler; dönüşte ilk dokunuş süreyi yenileyemesin diye her olayda bakılır. */
+    const idle = () => {
+      const over = Date.now() - last > c.state.privacy.lockMinutes * 60_000;
+      if (over) lock();
+      return over;
+    };
     const loop = async () => {
-      if (Date.now() - last > c.state.privacy.lockMinutes * 60_000) return lock();
+      if (idle()) return;
       if (!document.hidden) {
         await c.sync().catch(() => {});
         if (document.hasFocus()) await c.active().catch(() => {});
@@ -83,18 +101,25 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       if (!stop) timer = setTimeout(loop, POLL);
     };
     void loop();
-    const touch = () => (last = Date.now());
+    const touch = () => void (idle() || (last = Date.now()));
+    const back = (e: PopStateEvent) => show(places.current.get(e.state?.n ?? 0) ?? ["feed"]);
     const hash = () => {
       if (link.take()) go(link.target()!);
     };
     const events = ["pointerdown", "keydown", "scroll"] as const;
     events.forEach((e) => addEventListener(e, touch, { passive: true }));
+    addEventListener("focus", idle);
+    document.addEventListener("visibilitychange", idle);
     addEventListener("hashchange", hash);
+    addEventListener("popstate", back);
     return () => {
       stop = true;
       clearTimeout(timer);
       events.forEach((e) => removeEventListener(e, touch));
+      removeEventListener("focus", idle);
+      document.removeEventListener("visibilitychange", idle);
       removeEventListener("hashchange", hash);
+      removeEventListener("popstate", back);
     };
   }, [c]);
 
@@ -102,8 +127,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
   const p: Props = { c, s, go };
   const requests = S.live(s.contacts).filter(([, x]) => x.status === "incoming").length;
   const mail = S.friends(s).reduce((n, [f]) => n + S.unread(s, f), 0);
-  const groups = S.live(s.groups).filter(([, g]) => g.status === "invited").length +
-    S.live(s.joins).filter(([key, j]) => j.status === "wait" && S.get(s.groups, key.split(".")[0]!)?.status === "owner").length;
+  const groups = S.live(s.groups).reduce((n, [g, x]) => n + todo(s, g, x), 0);
   const item = (t: Tab, icon: Parameters<typeof Icon>[0]["name"], label: string, n = 0) => (
     <button type="button" aria-current={tab === t || (t === "chats" && tab === "people") ? "page" : undefined} onClick={() => go(t)}>
       <Icon name={icon} />
@@ -112,7 +136,8 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     </button>
   );
   return (
-    <div class="shell">
+    <div class={`shell ${s.look.wall ? "walled" : ""}`}>
+      <Wall c={c} look={s.look} />
       <nav aria-label="Bölümler">
         <p class="wordmark">Perde</p>
         {item("feed", "home", "Akış")}
@@ -128,10 +153,13 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
         {tab === "chats" && (id ? <Chat key={id} {...p} peer={id} /> : <Chats {...p} />)}
         {tab === "people" && <People {...p} />}
         {tab === "wallet" && <WalletView c={c} />}
-        {tab === "settings" && <Settings {...p} lock={lock} />}
+        {tab === "settings" && <Settings key={id} {...p} id={id} lock={lock} />}
       </main>
     </div>
   );
 }
 
-export const start = (initial?: Client) => render(<App initial={initial} />, document.getElementById("app")!);
+export const start = (initial?: Client) => {
+  applyTheme();
+  render(<App initial={initial} />, document.getElementById("app")!);
+};

@@ -4,9 +4,9 @@ import * as G from "../groups";
 import * as S from "../state";
 import { type Asset, WalletNet, assetById, exact, loadView, parseAmount, priceText } from "../wallet";
 import type { Props } from "./app";
-import { Composer, PostView } from "./feed";
+import { Block, Composer, PostView, nameOf } from "./feed";
 import { link } from "./link";
-import { Avatar, Confirm, CopyButton, ErrorLine, Modal, Page, useTask } from "./ui";
+import { Avatar, Confirm, CopyButton, ErrorLine, Modal, Page, Rich, useTask } from "./ui";
 import { Pay } from "./wallet-view";
 
 const net = new WalletNet();
@@ -19,6 +19,11 @@ const REASON: Record<string, string> = {
   pay: "Ödemen doğrulanamadı. Para gönderdiysen işlem kaydıyla grubun sahibine ulaş.",
 };
 
+const waiting = (s: S.State, id: string) => S.live(s.joins).filter(([k, j]) => k.startsWith(`${id}.`) && j.status === "wait");
+const reported = (s: S.State, id: string) => S.live(s.reports).filter(([, r]) => r.group === id);
+/** Yanıt bekleyenler: gelen davet ya da sahibi olduğumuz grupta istek ve bildirim. */
+export const todo = (s: S.State, id: string, g: G.Group) => (g.status === "invited" ? 1 : g.status === "owner" ? waiting(s, id).length + reported(s, id).length : 0);
+
 export function Groups({ c, s, go }: Props) {
   const [code, setCode] = useState(() => link.use("grup"));
   const [make, setMake] = useState(false);
@@ -27,17 +32,16 @@ export function Groups({ c, s, go }: Props) {
   return (
     <>
       <Page title="Gruplar"><button type="button" class="primary push" onClick={() => setMake(true)}>Grup kur</button></Page>
-      {list.map(([id, g]) => (
+      {list.length > 0 && <section class="list">{list.map(([id, g]) => (
         <button type="button" class="person" key={id} onClick={() => go("groups", id)}>
           <Avatar id={id} name={g.name} />
           <span class="grow">
             <strong>{g.name}</strong>
             <small>{g.status === "owner" || g.status === "member" ? `${g.members.length} üye · ${ruleText(g.rule)}` : g.status === "closed" ? REASON[g.reason ?? ""] ?? "Kapandı" : STATE[g.status]}</small>
           </span>
-          {g.status === "invited" && <span class="badge" aria-label="yeni davet">1</span>}
-          {g.status === "owner" && S.live(s.joins).some(([k, j]) => k.startsWith(`${id}.`) && j.status === "wait") && <span class="badge" aria-label="bekleyen istek">!</span>}
+          {todo(s, id, g) > 0 && <span class="badge" aria-label={`${todo(s, id, g)} bekleyen iş`}>{todo(s, id, g)}</span>}
         </button>
-      ))}
+      ))}</section>}
       {!list.length && (
         <div class="empty">
           <h2>Kendi sahneni kur</h2>
@@ -163,7 +167,7 @@ export function GroupPage(p: Props & { id: string }) {
       <>
         <Page title={g.name} onBack={() => go("groups")} />
         <div class="empty">
-          {g.about && <p class="text">{g.about}</p>}
+          {g.about && <p><Rich text={g.about} /></p>}
           <h2>{g.status === "closed" ? (REASON[g.reason ?? ""] ?? "Grup kapandı.") : g.status === "offer" ? ruleText(g.rule) : STATE[g.status]}</h2>
           {g.status === "asked" && <p>Grubun sahibi uygulamayı açınca isteğin işlenir. Kapatıp sonra dönebilirsin.</p>}
           {g.status === "paying" && <p>Ödemen zincirde kesinleşip grubun sahibi uygulamayı açınca girersin.</p>}
@@ -192,9 +196,12 @@ export function GroupPage(p: Props & { id: string }) {
       <Page title={g.name} onBack={() => go("groups")}>
         <button type="button" class="push" onClick={() => setOpen(g.status === "owner" ? "manage" : "members")}>{g.status === "owner" ? "Yönet" : "Üyeler"}</button>
       </Page>
-      {g.about && <p class="text">{g.about}</p>}
-      <p class="meta">{g.members.length} üye · {ruleText(g.rule)}</p>
+      <section class="panel about">
+        {g.about && <p><Rich text={g.about} /></p>}
+        <p class="meta">{g.members.length} üye · {ruleText(g.rule)}</p>
+      </section>
       {g.status === "owner" && <Requests c={c} s={s} id={id} />}
+      {g.status === "owner" && <Reports c={c} s={s} id={id} />}
       <Composer {...p} group={id} />
       {posts.map(([pid, post]) => <PostView key={pid} {...p} id={pid} post={post} inGroup />)}
       {!posts.length && (
@@ -220,10 +227,10 @@ export function GroupPage(p: Props & { id: string }) {
 
 function Requests({ c, s, id }: { c: Client; s: S.State; id: string }) {
   const t = useTask();
-  const list = S.live(s.joins).filter(([k, j]) => k.startsWith(`${id}.`) && j.status === "wait");
+  const list = waiting(s, id);
   if (!list.length) return null;
   return (
-    <section>
+    <section class="list">
       <h2>Katılmak isteyenler</h2>
       {list.map(([k, j]) => (
         <div class="person" key={k}>
@@ -234,6 +241,37 @@ function Requests({ c, s, id }: { c: Client; s: S.State; id: string }) {
         </div>
       ))}
       <ErrorLine text={t.error} />
+    </section>
+  );
+}
+
+/** Üyelerin bildirdiği paylaşımlar. Paylaşım silinince bildirimi de kapanır. */
+function Reports({ c, s, id }: { c: Client; s: S.State; id: string }) {
+  const [out, setOut] = useState<string>();
+  const t = useTask();
+  const posts = new Map<string, S.Report[]>();
+  for (const [, r] of reported(s, id)) posts.set(r.post, [...(posts.get(r.post) ?? []), r]);
+  if (!posts.size) return null;
+  return (
+    <section class="list">
+      <h2>Bildirilen paylaşımlar</h2>
+      {[...posts].map(([pid, reports]) => {
+        const p = S.get(s.posts, pid);
+        if (!p) return null;
+        return (
+          <div class="report" key={pid}>
+            <p class="clip"><strong>{nameOf(c, s, p.from, id)}</strong> {p.text || "Fotoğraf"}</p>
+            {reports.map((r) => <p class="meta" key={r.from}>{nameOf(c, s, r.from, id)}: {r.why}</p>)}
+            <div class="row">
+              <button type="button" disabled={t.busy} onClick={() => t.run(() => c.mutate((st, k) => S.deletePost(st, k, pid, true)))}>Gruptan kaldır</button>
+              {p.from !== c.keys.id && <button type="button" onClick={() => setOut(p.from)}>Kişiyi engelle</button>}
+              <button type="button" class="quiet" disabled={t.busy} onClick={() => t.run(() => c.mutate((st) => G.closeReports(st, pid)))}>Yok say</button>
+            </div>
+          </div>
+        );
+      })}
+      <ErrorLine text={t.error} />
+      {out && <Block c={c} id={out} name={nameOf(c, s, out, id)} onClose={() => setOut(undefined)} />}
     </section>
   );
 }
@@ -249,7 +287,7 @@ function Manage({ c, s, id, g, onLeave, onClose }: { c: Client; s: S.State; id: 
   if (out)
     return (
       <Confirm title={`${out.name} çıkarılsın mı?`} action="Gruptan çıkar" onClose={onClose}
-        body={`Gruptaki yeni paylaşımları göremez.${g.rule.kind === "paid" ? " Ödediği ücret kendiliğinden geri gitmez." : ""}`}
+        body={`Gruptaki yeni paylaşımları göremez.${g.rule.kind === "paid" ? " Ödediği ücret kendiliğinden geri gitmez." : g.rule.kind === "free" ? " Bağlantıyla yeniden girebilir; girmesini istemiyorsan bir paylaşımından engelle." : ""}`}
         onConfirm={() => c.mutate((st, k) => G.removeMember(st, k, id, out.sign))} />
     );
   return (

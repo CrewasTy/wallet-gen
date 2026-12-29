@@ -1,50 +1,15 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { Client } from "../src/client";
 import {
-  createPhrase, decodeInvite, deriveKeys, encodeInvite, isPhrase, lock, lockWithPassword, openSeal, safetyNumber,
-  seal, unlock, unlockWithPassword, utf8, newId,
+  createPhrase, decodeInvite, deriveKeys, encodeInvite, isPhrase, lock, lockWithPassword, newId, openSeal, safetyNumber, seal, unlock, unlockWithPassword, utf8,
 } from "../src/crypto";
-import * as S from "../src/state";
 import * as G from "../src/groups";
 import { startServer } from "../src/server";
+import * as S from "../src/state";
+import { PASS, dms, settle, texts, world } from "./world";
 
-const sms = new Map<string, string>();
-let serial = 0;
-const PASS = "uzun parola";
-let srv: Awaited<ReturnType<typeof startServer>>;
-beforeAll(async () => {
-  srv = await startServer({ web: false, rateLimit: 1e9, sendSms: (to, text) => void sms.set(to, text.match(/\d{6}/)![0]) });
-});
+const { srv, sms, nextPhone, confirm, backupOf, user, invite, befriend, dump } = await world();
 afterAll(() => srv.stop());
-
-const nextPhone = () => `+90532${String(++serial).padStart(7, "0")}`;
-const confirm = async (phone: string) => {
-  await Client.requestCode(phone, srv.url);
-  return Client.confirmCode(phone, sms.get(phone)!, srv.url);
-};
-const user = async (name: string, privacy: Partial<S.Privacy> = {}, phone = nextPhone()) => {
-  const phrase = createPhrase();
-  const c = await Client.create(phrase, name, await confirm(phone), await backupOf(phrase), privacy, srv.url);
-  c.jitter = 0;
-  return c;
-};
-// scrypt yavaş olduğu için ortak bir yedek kullanılır; gerçek yedek telefon testinde denenir.
-let shared: Promise<string> | undefined;
-const backupOf = (phrase: string) => (shared ??= lockWithPassword(phrase, PASS));
-const invite = (c: Client) => encodeInvite(S.myCard(c.state, c.keys));
-const befriend = async (a: Client, b: Client) => {
-  await b.mutate((s, k) => S.addByInvite(s, k, decodeInvite(invite(a))));
-  await b.flush();
-  await a.sync();
-  await a.mutate((s, k) => S.accept(s, k, b.keys.id));
-  await a.flush();
-  await b.sync();
-};
-const settle = async (...cs: Client[]) => {
-  for (let i = 0; i < 3; i++) for (const c of cs) await c.sync();
-};
-const texts = (c: Client) => S.live(c.state.posts).map(([, p]) => p.text).sort();
-const dms = (c: Client) => S.live(c.state.dms).map(([, d]) => d.text).sort();
 
 test("kripto: türetme, parola, davet, güvenlik numarası", async () => {
   const p = createPhrase();
@@ -71,12 +36,15 @@ test("zarf: yalnızca alıcı açar, boyut içerik uzunluğunu sızdırmaz, baş
   const [a, b, c] = [1, 2, 3].map(() => deriveKeys(createPhrase()));
   const card = (k: any) => S.myCard(S.newState(""), k);
   const msg = (text: string) => ({ id: newId(), t: "dm", ts: 1, b: { text } });
-  const env = seal(a!, card(b), msg("merhaba"));
+  const put = (to: any, text: string) => seal(a!, card(to), to.box.publicKey, msg(text));
+  const env = put(b, "merhaba");
   expect(openSeal(b!, env)?.b.text).toBe("merhaba");
   expect(openSeal(c!, env)).toBeNull();
-  expect(seal(a!, card(b), msg("a".repeat(300))).length).toBe(env.length);
+  expect(put(b, "a".repeat(300)).length).toBe(env.length);
+  // Özeti karttakiyle tutmayan anahtara mesaj kilitlenmez
+  expect(() => seal(a!, card(b), c!.box.publicKey, msg("x"))).toThrow("doğrulanamadı");
   // b kutusuna c için imzalanmış mesaj: imza geçerli olsa da reddedilir
-  expect(openSeal(b!, seal(a!, { sign: c!.id, box: card(b).box }, msg("x")))).toBeNull();
+  expect(openSeal(b!, seal(a!, { sign: c!.id, box: card(b).box }, b!.box.publicKey, msg("x")))).toBeNull();
 });
 
 test("arkadaşlık, paylaşım, beğeni, yanıt ve mesaj akışı", async () => {
@@ -113,12 +81,9 @@ test("sunucu veritabanında ne içerik ne sosyal kimlik ne isim bulunur", async 
   await befriend(a, b);
   await a.mutate((s) => S.sendDm(s, b.keys.id, "COKGIZLI"));
   await a.flush();
-  const dump = ["mailbox", "token", "vault", "envelope", "blob", "phone"]
-    .flatMap((t) => srv.db.query(`SELECT * FROM ${t}`).all() as any[])
-    .map((r) => Object.values(r).map((v) => (v instanceof Uint8Array ? Buffer.from(v).toString("latin1") : String(v))).join("|"))
-    .join("\n");
-  expect(dump).toContain(S.myCard(a.state, a.keys).mb); // döküm gerçekten dolu
-  for (const secret of ["GizliAda", "GizliBora", "COKGIZLI", a.keys.id, b.keys.id, a.state.token.v, a.state.me.phone, a.state.me.phone.slice(1)]) expect(dump).not.toContain(secret);
+  const all = dump();
+  expect(all).toContain(S.myCard(a.state, a.keys).mb); // döküm gerçekten dolu
+  for (const secret of ["GizliAda", "GizliBora", "COKGIZLI", a.keys.id, b.keys.id, a.state.token.v, a.state.me.phone, a.state.me.phone.slice(1)]) expect(all).not.toContain(secret);
 });
 
 test("çıkarılan kişi bir daha ulaşamaz, kalan arkadaşlar etkilenmez", async () => {
@@ -403,8 +368,7 @@ test("cüzdanla giriş: bağlama, giriş, ayırma; son giriş yolu kaldırılama
   expect(a.state.me.phone).toBe("");
   await a.deleteAccount();
   expect(await Client.phraseByWallet(words, srv.url)).toBeNull();
-  const dump = JSON.stringify(srv.db.query("SELECT * FROM locker").all());
-  expect(dump).not.toContain(words.split(" ")[0]!);
+  expect(dump()).not.toContain(words);
 });
 
 const make = (c: Client, rule: G.Rule, name = "Kulüp") => c.mutate((s, k) => G.createGroup(s, k, { name, about: "", rule }));

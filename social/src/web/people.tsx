@@ -4,14 +4,16 @@ import { type Card, decodeInvite, encodeInvite, newId, safetyNumber } from "../c
 import * as S from "../state";
 import type { Props } from "./app";
 import { link } from "./link";
-import { Avatar, Confirm, CopyButton, ErrorLine, Modal, Page, useTask } from "./ui";
+import { Block } from "./feed";
+import { Avatar, Confirm, CopyButton, ErrorLine, Modal, Page, Qr, useTask } from "./ui";
 
 export function People({ c, s, go }: Props) {
   const [code, setCode] = useState(() => link.use("ekle"));
   const [done, setDone] = useState("");
   const [open, setOpen] = useState<string>();
   const [circle, setCircle] = useState<string>();
-  const [ask, setAsk] = useState(false);
+  const [guest, setGuest] = useState<string>();
+  const [ask, setAsk] = useState<"renew" | "qr">();
   const t = useTask();
   const act = useTask();
   const mine = `${location.origin}/#ekle=${encodeInvite(S.myCard(s, c.keys))}`;
@@ -21,17 +23,15 @@ export function People({ c, s, go }: Props) {
     <>
       <Page title="Kişiler" onBack={() => go("chats")} />
       {by("incoming").length > 0 && (
-        <section>
-          <h2>Seninle bağlantı kurmak isteyenler</h2>
+        <section class="list">
+          <h2>Seni eklemek isteyenler</h2>
           {by("incoming").map(([id, x]) => (
             <div class="person" key={id}>
               <Avatar id={id} name={x.name} />
-              <strong class="grow">{x.name}</strong>
-              <button type="button" class="quiet" disabled={act.busy} onClick={() => act.run(() => c.mutate((st) => S.removeContact(st, id)))}>Reddet</button>
-              <button type="button" class="primary" disabled={act.busy} onClick={() => act.run(() => c.mutate((st, k) => S.accept(st, k, id)))}>Kabul et</button>
+              <span class="grow"><strong>{x.name}</strong><small>{S.namesake(s, id, x.name) ? "Aynı adda bir arkadaşın var" : "Adı doğrulanmadı"}</small></span>
+              <button type="button" class="primary" onClick={() => setGuest(id)}>İncele</button>
             </div>
           ))}
-          <ErrorLine text={act.error} />
         </section>
       )}
 
@@ -41,7 +41,8 @@ export function People({ c, s, go }: Props) {
         <input readOnly aria-label="Davet bağlantın" value={mine} onFocus={(e) => e.currentTarget.select()} />
         <div class="row">
           <CopyButton text={mine} label="Bağlantıyı kopyala" />
-          <button type="button" class="quiet" onClick={() => setAsk(true)}>Bağlantıyı yenile</button>
+          <button type="button" onClick={() => setAsk("qr")}>Karekod</button>
+          <button type="button" class="quiet" onClick={() => setAsk("renew")}>Yenile</button>
         </div>
       </section>
 
@@ -68,7 +69,7 @@ export function People({ c, s, go }: Props) {
         {done && <p role="status">{done}</p>}
       </form>
 
-      <section>
+      <section class="list">
         <h2>Arkadaşlar</h2>
         {by("active").sort(byName).map(([id, x]) => (
           <button type="button" class="person" key={id} onClick={() => setOpen(id)}>
@@ -77,6 +78,7 @@ export function People({ c, s, go }: Props) {
           </button>
         ))}
         {!by("active").length && <p class="meta">Davetin kabul edilince arkadaşların burada listelenir.</p>}
+        <ErrorLine text={act.error} />
         {by("pending").map(([id]) => (
           <div class="person" key={id}>
             <span class="grow"><strong>Yanıt bekleniyor</strong><small>Kod: {id.slice(0, 8)}</small></span>
@@ -85,7 +87,7 @@ export function People({ c, s, go }: Props) {
         ))}
       </section>
 
-      <section>
+      <section class="list">
         <h2>Çemberler</h2>
         <p class="meta">Paylaşımı yalnızca bir çembere gönderebilirsin. Çemberleri ve kimlerin içinde olduğunu senden başka kimse görmez.</p>
         {S.live(s.circles).map(([id, x]) => (
@@ -98,9 +100,17 @@ export function People({ c, s, go }: Props) {
 
       {open && S.get(s.contacts, open) && <Friend c={c} s={s} go={go} id={open} onClose={() => setOpen(undefined)} />}
       {circle && <CircleEditor c={c} s={s} id={circle} onClose={() => setCircle(undefined)} />}
-      {ask && (
+      {guest && S.get(s.contacts, guest)?.status === "incoming" && <Guest c={c} s={s} id={guest} onClose={() => setGuest(undefined)} />}
+      {ask === "qr" && (
+        <Modal title="Davet karekodun" onClose={() => setAsk(undefined)}>
+          <Qr text={mine} label="Davet karekodun" />
+          <p>Yanındaki arkadaşın telefonunun kamerasıyla okutsun. Sana istek gelir, sen onaylarsın.</p>
+          <button type="button" onClick={() => setAsk(undefined)}>Kapat</button>
+        </Modal>
+      )}
+      {ask === "renew" && (
         <Confirm
-          title="Davet bağlantısı yenilensin mi?" action="Yenile" onClose={() => setAsk(false)}
+          title="Davet bağlantısı yenilensin mi?" action="Yenile" onClose={() => setAsk(undefined)}
           body="Daha önce gönderdiğin bağlantılarla yeni istek gelemez. Mevcut arkadaşların etkilenmez."
           onConfirm={() => c.mutate(S.rotateToken)}
         />
@@ -109,11 +119,35 @@ export function People({ c, s, go }: Props) {
   );
 }
 
-function Friend({ c, s, go, id, onClose }: Props & { id: string; onClose: () => void }) {
+/** Tanınmayan birinden gelen istek. Kabul etmeden önce neyin doğrulanmadığı söylenir. */
+function Guest({ c, s, id, onClose }: { c: Client; s: S.State; id: string; onClose: () => void }) {
+  const { name } = S.get(s.contacts, id)!;
+  const [block, setBlock] = useState(false);
+  const t = useTask();
+  const run = async (fn: () => unknown) => (await t.run(fn)) && onClose();
+  if (block) return <Block c={c} id={id} name={name} onClose={onClose} />;
+  return (
+    <Modal title={`${name} seni eklemek istiyor`} onClose={onClose}>
+      {S.namesake(s, id, name) && <p class="note alarm"><strong>Dikkat:</strong> {name} adında bir arkadaşın zaten var ve bu o hesap değil. Kabul etmeden önce arkadaşına başka bir yoldan sor.</p>}
+      <p>Bu adı kendisi yazdı, biz doğrulayamayız. Böyle bir istek beklemiyorsan reddet; reddettiğini öğrenmez.</p>
+      <p class="meta">Kabul edersen yeni paylaşımlarını görür ve sana yazabilir. Kimseye kelimelerini, parolanı ya da onay kodunu verme.</p>
+      <ErrorLine text={t.error} />
+      <div class="stack">
+        <button type="button" class="primary" disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => S.accept(st, k, id)))}>Kabul et</button>
+        <button type="button" disabled={t.busy} onClick={() => run(() => c.mutate((st) => S.removeContact(st, id)))}>Reddet</button>
+        <button type="button" class="danger" onClick={() => setBlock(true)}>Engelle</button>
+        <button type="button" class="quiet" onClick={onClose}>Sonra karar vereceğim</button>
+      </div>
+    </Modal>
+  );
+}
+
+export function Friend({ c, s, go, id, onClose }: Props & { id: string; onClose: () => void }) {
   const x = S.get(s.contacts, id)!;
-  const [ask, setAsk] = useState(false);
+  const [ask, setAsk] = useState<"remove" | "block">();
   const number = useMemo(() => safetyNumber(S.myCard(s, c.keys), x), [x.sign, x.box]);
   const t = useTask();
+  if (ask === "block") return <Block c={c} id={id} name={x.name} onClose={onClose} />;
   if (ask)
     return (
       <Confirm
@@ -136,8 +170,9 @@ function Friend({ c, s, go, id, onClose }: Props & { id: string; onClose: () => 
       </label>
       <ErrorLine text={t.error} />
       <div class="stack">
-        <button type="button" class="primary" onClick={() => go("chats", id)}>Mesaj yaz</button>
-        <button type="button" class="danger" onClick={() => setAsk(true)}>Arkadaşlıktan çıkar</button>
+        <button type="button" class="primary" onClick={() => (onClose(), go("chats", id))}>Mesaj yaz</button>
+        <button type="button" onClick={() => setAsk("remove")}>Arkadaşlıktan çıkar</button>
+        <button type="button" class="danger" onClick={() => setAsk("block")}>Engelle</button>
         <button type="button" class="quiet" onClick={onClose}>Kapat</button>
       </div>
     </Modal>

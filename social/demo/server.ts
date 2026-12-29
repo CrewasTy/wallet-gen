@@ -1,8 +1,10 @@
 // Önizleme için sunucunun bellek içi taklidi. Uygulama kodu aynen çalışır, yalnızca `fetch` buraya gelir.
-import { b64, newId } from "../src/crypto";
+import type { ServerView } from "../src/client";
+import { b64, newId, sha256, unb64, utf8 } from "../src/crypto";
 import { DEMO_NETS, demoNode } from "./nodes";
 
 interface Box {
+  key: Uint8Array;
   vault?: Uint8Array;
   version: number;
   inbox: { id: number; d: string }[];
@@ -25,12 +27,24 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
   const mb = h.get("x-key") ?? "";
   const id = path.split("/")[3] ?? "";
   const box = boxes.get(mb);
-  const route = `${init.method ?? "GET"} ${path.replace(/^(\/api\/(?:send|blob|net))\/.+$/, "$1/:id")}`;
+  const route = `${init.method ?? "GET"} ${path.replace(/^(\/api\/(?:send|blob|net|key))\/.+$/, "$1/:id")}`;
 
   switch (route) {
     case "PUT /api/mailbox":
-      if (!box) boxes.set(mb, { version: 0, inbox: [] });
+      boxes.set(mb, { version: 0, inbox: [], ...box, key: unb64(JSON.parse(text()).key) });
       return ok();
+    case "GET /api/key/:id": {
+      const to = boxes.get(id);
+      return to ? new Response(to.key as BodyInit) : fail(404, "Alıcı bulunamadı.");
+    }
+    case "GET /api/me": {
+      const mine = [...phones].find(([, v]) => v.mb === mb);
+      return box ? ok({
+        day: Math.floor(Date.now() / 86_400_000), vault: { size: box.vault!.length, sample: b64(box.vault!.slice(0, 48)) },
+        inbox: { count: box.inbox.length, size: box.inbox.reduce((n, e) => n + unb64(e.d).length, 0) },
+        phone: mine ? { hash: b64(sha256(utf8(mine[0]))), listed: !!mine[1].card } : null,
+      } satisfies ServerView) : fail(404, "Hesap bulunamadı.");
+    }
     case "GET /api/vault":
       return box?.vault ? new Response(box.vault as BodyInit, { headers: { "x-version": String(box.version) } }) : fail(404, "Hesap bulunamadı.");
     case "PUT /api/vault":
@@ -80,7 +94,6 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       const { ticket, backup } = JSON.parse(text());
       for (const [p, v] of phones) if (v.mb === mb) phones.delete(p);
       phones.set(tickets.get(ticket) ?? "", { mb, backup, card: null });
-      if (!box) boxes.set(mb, { version: 0, inbox: [] });
       return ok();
     }
     case "PUT /api/phone/backup":

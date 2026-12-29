@@ -1,7 +1,7 @@
 // Kurulumsuz önizleme: üç örnek arkadaş, bellek içi sunucu ve gerçek uygulama arayüzü.
 import { render } from "preact";
 import { Client } from "../src/client";
-import { createPhrase, lockWithPassword } from "../src/crypto";
+import { createPhrase, deviceBox, lockWithPassword } from "../src/crypto";
 import * as G from "../src/groups";
 import * as S from "../src/state";
 import { addressesOf, storeWallet } from "../src/wallet";
@@ -11,6 +11,7 @@ import { isMined } from "./nodes";
 import { demoFetch } from "./server";
 
 const PASSWORD = "perde-demo";
+const PHONE = "+90 555 000 00 00";
 globalThis.fetch = demoFetch as typeof fetch;
 
 const mem = new Map<string, string>();
@@ -26,9 +27,10 @@ const realNow = Date.now.bind(Date);
 /** Örnek içeriği geçmişte yazılmış gibi gösterir; olaylar eskiden yeniye işlenir. */
 const at = (minutesAgo: number) => (Date.now = () => realNow() - minutesAgo * 60_000);
 
-async function person(name: string, privacy: Partial<S.Privacy> = {}) {
+async function person(name: string, phone?: string) {
   const phrase = createPhrase(15);
-  const c = await Client.create(phrase, name, null, "", { lastSeen: true, readReceipts: true, ...privacy });
+  const [ticket, backup] = phone ? [await Client.confirmCode(phone, "123456"), await lockWithPassword(phrase, PASSWORD)] : [null, ""];
+  const c = await Client.create(phrase, name, ticket, backup, { lastSeen: true, readReceipts: true });
   c.jitter = 0;
   return c;
 }
@@ -41,8 +43,8 @@ async function link(a: Client, b: Client) {
   await b.flush();
   await a.sync();
 }
-const say = async (from: Client, to: Client, text: string) => {
-  await from.mutate((s) => S.sendDm(s, to.keys.id, text));
+const say = async (from: Client, to: Client, text: string, img?: S.ImageRef, once = false) => {
+  await from.mutate((s) => S.sendDm(s, to.keys.id, text, img, once));
   await from.flush();
   await to.sync();
 };
@@ -92,9 +94,10 @@ function picture(): Promise<Uint8Array> {
 
 async function seed() {
   at(60 * 50);
-  const [me, deniz, cem, ece] = await Promise.all([person("Sen"), person("Deniz"), person("Cem"), person("Ece")]);
+  const [me, deniz, cem, ece] = await Promise.all([person("Sen", PHONE), person("Deniz"), person("Cem"), person("Ece")]);
   for (const f of [deniz, cem, ece]) await link(me, f);
   await me.mutate((s) => {
+    S.setLook(s, { wall: "deniz.7", level: 2 });
     S.saveCircle(s, "yakinlar", "Yakınlar", [deniz.keys.id, ece.keys.id]);
     S.setVerified(s, deniz.keys.id, true);
   });
@@ -106,7 +109,7 @@ async function seed() {
   await me.mutate((s, k) => S.toggleReact(s, k, S.live(s.posts)[0]![0]));
 
   at(60 * 5);
-  const mine = await me.mutate((s, k) => S.addPost(s, k, { text: "Cumartesi kahvaltısı bizde. Peynir getiren baş köşeye oturur.", circle: "yakinlar", days: 7 }));
+  const mine = await me.mutate((s, k) => S.addPost(s, k, { text: "Cumartesi kahvaltısı bizde. Peynir getiren baş köşeye oturur.", circle: "yakinlar", days: 7, bg: "safran.12" }));
   await me.flush();
   at(60 * 4);
   for (const f of [deniz, ece]) {
@@ -118,7 +121,8 @@ async function seed() {
   await me.sync();
 
   at(70);
-  const img = await deniz.uploadImage(await picture(), 1200, 720, 1);
+  const sunset = await picture();
+  const img = await deniz.uploadImage(sunset, 1200, 720, 1);
   await deniz.mutate((s, k) => S.addPost(s, k, { text: "Bu akşam deniz çarşaf gibiydi.", days: 1, img }));
   await deniz.flush();
   await me.sync();
@@ -156,11 +160,11 @@ async function seed() {
 
   at(60 * 3);
   await selin.sync();
-  await selin.mutate((s, k) => S.addPost(s, k, { text: "Bu hafta Yeşilçam'dan bir şey seçelim mi?", group: film, days: 7 }));
+  await selin.mutate((s, k) => S.addPost(s, k, { text: "Bu hafta Yeşilçam'dan bir şey seçelim mi?", group: film, days: 7, bg: "gece.21" }));
   await selin.flush();
   await Promise.all([me.sync(), cem.sync()]);
   at(95);
-  await ece.mutate((s, k) => S.addPost(s, k, { text: "Pazarda enginar bollaşmış, tanesi uygun. Akşama zeytinyağlı yapıyorum.", group: mutfak, days: 7 }));
+  await ece.mutate((s, k) => S.addPost(s, k, { text: "Pazarda enginar bollaşmış, tanesi uygun. Akşama zeytinyağlı yapıyorum.", group: mutfak, days: 7, bg: "zumrut.5" }));
   await ece.flush();
   await Promise.all([me.sync(), deniz.sync()]);
   await deniz.mutate((s, k) => {
@@ -173,17 +177,22 @@ async function seed() {
   await say(me, deniz, "Fotoğraf çok güzel, neresi orası?");
   at(38);
   await say(deniz, me, "Bizim koy! Yarın akşam yine gideceğiz, gelsene.");
+  await say(deniz, me, "", await deniz.uploadImage(sunset, 1200, 720, 30));
   at(20);
   await join(onur, me, mutfak);
   at(12);
   await say(cem, me, "Yeni eve ne zaman geliyorsun?");
+  await say(cem, me, "", await cem.uploadImage(sunset, 1200, 720, 30), true);
   at(3);
-  const mert = await person("Mert");
-  await mert.mutate((s, k) => S.addByInvite(s, k, S.myCard(me.state, me.keys)));
-  await mert.flush();
+  // İki istek: biri gerçek, biri arkadaşının adını kullanan yabancı
+  const guests = await Promise.all([person("Mert"), person("Deniz")]);
+  for (const g of guests) {
+    await g.mutate((s, k) => S.addByInvite(s, k, S.myCard(me.state, me.keys)));
+    await g.flush();
+  }
   await me.sync();
   Date.now = realNow;
-  return { me, friends: [deniz, cem, ece, mert, selin] };
+  return { me, friends: [deniz, cem, ece, selin, ...guests] };
 }
 
 const ANSWERS = ["Süper, haberleşiriz!", "Bence de.", "Akşam ararım, uzun hikâye.", "Tamamdır."];
@@ -220,13 +229,16 @@ const root = document.getElementById("app")!;
 root.replaceChildren();
 start();
 const enter = document.getElementById("demo-enter") as HTMLButtonElement;
+const note = document.querySelector<HTMLElement>(".demo-note")!;
+new ResizeObserver(() => document.documentElement.style.setProperty("--above", `${note.offsetHeight}px`)).observe(note);
 enter.disabled = false;
 enter.onclick = async () => {
   enter.disabled = true;
-  saveDevice(box);
+  saveDevice(deviceBox(box));
   await storeWallet(createPhrase(15), PASSWORD, me.keys.vault);
   render(null, root);
   start(me);
   enter.remove();
+  document.getElementById("demo-more")!.remove();
 };
 liven(friends);

@@ -1,7 +1,9 @@
 // Hesabın tüm durumu: cihazda bellekte, sunucuda yalnızca şifreli kasa olarak durur.
 // Her kayıt "son yazan kazanır" ile birleşir; böylece aynı hesap birden çok cihazda çalışır.
-import { type Group, type Join, applyGroup, memberOf, peersOf } from "./groups";
-import { type Card, type Keys, type Message, b64, isCard, isToken, newId, random } from "./crypto";
+import { type Group, type Join, applyGroup, cutTies, memberOf, peersOf } from "./groups";
+import { type Card, type Keys, type Message, b64, boxPrint, isCard, isToken, newId, random } from "./crypto";
+import { DEFAULT_LOOK, type Look, ebruOf } from "./look";
+import { cleanLinks, hasSecretWords, plainName } from "./text";
 
 export const DAY = 86_400_000;
 /** İçeriğin ömrü, gün olarak. 0: kullanıcı silene kadar durur. */
@@ -47,6 +49,7 @@ export interface ImageRef {
   key: string;
   w: number;
   h: number;
+  /** Sunucudaki kopyayı silme anahtarı. */
   del?: string;
 }
 export interface Post extends Rec {
@@ -55,6 +58,8 @@ export interface Post extends Rec {
   text: string;
   exp: number;
   img?: ImageRef;
+  /** Yazı karesinin zemini (bkz. look.ts). Yoksa paylaşanın rengi kullanılır. */
+  bg?: string;
   /** Yalnızca kendi paylaşımlarımızda. */
   to?: string[];
   audience?: string;
@@ -80,6 +85,16 @@ export interface Dm extends Rec {
   ts: number;
   text: string;
   exp: number;
+  img?: ImageRef;
+  /** Fotoğraf bir kez açılır; açılınca iki taraftan ve sunucudan silinir. */
+  once?: true;
+  opened?: true;
+}
+export interface Report extends Rec {
+  group: string;
+  post: string;
+  from: string;
+  why: string;
 }
 export interface OutItem extends Rec {
   card: Card;
@@ -133,9 +148,16 @@ export interface State {
   paid: Record<string, { u: number; group: string; from: string; asset: string; amount: string }>;
   /** Cüzdanla giriş bağlıysa anahtarı. */
   locker: { u: number; seed: string };
+  look: Look;
+  blocked: Record<string, { u: number; del?: true; name: string }>;
+  /** Sahibi olduğumuz gruplarda bildirilen paylaşımlar; anahtar `paylaşım.bildiren`. */
+  reports: Record<string, Report>;
 }
 
-const MAPS = ["contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "outbox"] as const;
+const SINGLES = ["me", "privacy", "locker", "token", "look"] as const;
+const MAPS = [
+  "contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "blocked", "reports", "outbox",
+] as const;
 
 export const newState = (name: string, phone = "", now = Date.now()): State => ({
   v: 1,
@@ -143,7 +165,9 @@ export const newState = (name: string, phone = "", now = Date.now()): State => (
   privacy: { ...DEFAULT_PRIVACY },
   token: { u: now, v: b64(random(16)) },
   contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {}, groups: {}, joins: {}, peers: {}, paid: {},
+  blocked: {}, reports: {},
   locker: { u: now, seed: "" },
+  look: { ...DEFAULT_LOOK },
 });
 
 /** Eski sürümde kaydedilmiş kasalardaki eksik alanları tamamlar. */
@@ -164,19 +188,14 @@ export const tomb = (map: Record<string, any>, id: string, now: number, extra = 
 
 export const myCard = (s: State, k: Keys): Card => ({
   sign: k.id,
-  box: b64(k.box.publicKey),
+  box: boxPrint(k.box.publicKey),
   mb: b64(k.mailbox.publicKey),
   token: s.token.v,
 });
 
 export function merge(a: State, b: State): State {
-  const out: any = {
-    v: 1,
-    me: b.me.u > a.me.u ? b.me : a.me,
-    privacy: b.privacy.u > a.privacy.u ? b.privacy : a.privacy,
-    locker: b.locker.u > a.locker.u ? b.locker : a.locker,
-    token: b.token.u > a.token.u ? b.token : a.token,
-  };
+  const out: any = { v: 1 };
+  for (const key of SINGLES) out[key] = b[key].u > a[key].u ? b[key] : a[key];
   for (const m of MAPS) {
     const res: Record<string, any> = { ...a[m] };
     for (const [id, r] of Object.entries(b[m])) if (!res[id] || r.u > res[id].u) res[id] = r;
@@ -199,8 +218,8 @@ export function prune(s: State, now = Date.now()): boolean {
   };
   for (const [id, p] of live(s.posts)) if (expired(p.exp, now)) kill(s.posts, id);
   for (const [id, d] of live(s.dms)) if (expired(d.exp, now)) kill(s.dms, id);
-  for (const m of ["replies", "reacts"] as const)
-    for (const [id, r] of live<Reply | React>(s[m])) if (!get(s.posts, r.post)) kill(s[m], id);
+  for (const m of ["replies", "reacts", "reports"] as const)
+    for (const [id, r] of live<Reply | React | Report>(s[m])) if (!get(s.posts, r.post)) kill(s[m], id);
   for (const [id, o] of live(s.outbox)) if (o.u < now - OUTBOX_DAYS * DAY) kill(s.outbox, id);
   for (const m of MAPS)
     for (const [id, r] of Object.entries(s[m]))
@@ -260,6 +279,17 @@ const sharedPhone = (v: unknown) => (typeof v === "string" && /^\+[1-9]\d{7,14}$
 
 export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
+/** Gönderilecek metin: bağlantılardaki izleme kodları atılır, cüzdan ve kurtarma kelimeleri durdurulur. */
+function compose(raw: string, max: number): string {
+  const text = clean(cleanLinks(raw), max);
+  if (hasSecretWords(text))
+    throw new Error("Bu metin cüzdan ya da kurtarma kelimelerine benziyor, bu yüzden göndermedik. Bu kelimeleri senden isteyen herkes dolandırıcıdır.");
+  return text;
+}
+
+/** Aynı adı kullanan başka bir arkadaş varsa döner; taklit hesaplara karşı uyarmak için. */
+export const namesake = (s: State, id: string, name: string) => friends(s).find(([f, c]) => f !== id && plainName(c.name) === plainName(name))?.[1];
+
 export function addByInvite(s: State, k: Keys, card: Card): "requested" | "accepted" {
   if (card.sign === k.id) throw new Error("Bu senin kendi davet kodun.");
   const c = get(s.contacts, card.sign);
@@ -317,8 +347,19 @@ export function removeContact(s: State, id: string) {
   }
 }
 
-export function addPost(s: State, k: Keys, o: { text: string; circle?: string; group?: string; days: number; img?: ImageRef }): string {
-  const text = clean(o.text, MAX_POST);
+/** Çıkarır ve engeller: kurduğu gruplardan ayrılırız, bizimkilerden çıkarılır, ondan gelen hiçbir şey işlenmez. */
+export function block(s: State, k: Keys, id: string, name: string) {
+  if (id === k.id) return;
+  removeContact(s, id);
+  cutTies(s, k, id);
+  s.blocked[id] = { u: tick(), name };
+}
+export const unblock = (s: State, id: string) => tomb(s.blocked, id, tick());
+
+export const setLook = (s: State, patch: Partial<Omit<Look, "u">>) => void (s.look = { ...s.look, ...patch, u: tick() });
+
+export function addPost(s: State, k: Keys, o: { text: string; circle?: string; group?: string; days: number; img?: ImageRef; bg?: string }): string {
+  const text = compose(o.text, MAX_POST);
   if (!text && !o.img) throw new Error("Paylaşım boş olamaz.");
   const circle = o.circle ? get(s.circles, o.circle) : undefined;
   // Seçilen çember silinmişse sessizce herkese gitmesin.
@@ -326,15 +367,15 @@ export function addPost(s: State, k: Keys, o: { text: string; circle?: string; g
   const group = o.group ? memberOf(s, o.group, k.id) : undefined;
   if (o.group && !group) throw new Error("Bu grubun üyesi değilsin.");
   const to = group
-    ? group.members.filter((m) => m.sign !== k.id).map((m) => m.sign)
+    ? group.members.filter((m) => m.sign !== k.id && !get(s.blocked, m.sign)).map((m) => m.sign)
     : friends(s).filter(([id]) => !circle || circle.members.includes(id)).map(([id]) => id);
   const id = newId();
   const ts = tick();
   if (!validDays(o.days)) throw new Error("Geçersiz süre.");
   const exp = expiry(ts, o.days);
-  const img = o.img && { id: o.img.id, key: o.img.key, w: o.img.w, h: o.img.h };
-  s.posts[id] = { u: ts, from: k.id, ts, text, exp, img: o.img, to, audience: group?.name ?? circle?.name, group: o.group };
-  for (const f of to) queue(s, cardOf(s, f)!, "post", { text, exp, img, group: o.group }, id);
+  const bg = o.img ? undefined : bgFrom(o.bg);
+  s.posts[id] = { u: ts, from: k.id, ts, text, exp, img: o.img, bg, to, audience: group?.name ?? circle?.name, group: o.group };
+  for (const f of to) queue(s, cardOf(s, f)!, "post", { text, exp, img: imageFrom(o.img), bg, group: o.group }, id);
   return id;
 }
 
@@ -346,12 +387,13 @@ const tellAudience = (s: State, p: Post, t: string, b: unknown) => {
   }
 };
 
-/** Başkasının paylaşımı yalnızca bizden kalkar; kendi paylaşımımız istenirse herkesten. */
+/** Başkasının paylaşımı yalnızca bizden kalkar; kendi paylaşımımız ya da kendi grubumuzdaki, istenirse herkesten. */
 export function deletePost(s: State, k: Keys, id: string, everyone: boolean) {
   const p = get(s.posts, id);
   if (!p) return;
   tomb(s.posts, id, tick());
   if (everyone && p.from === k.id) tellAudience(s, p, "delete", { id });
+  else if (everyone && p.group && get(s.groups, p.group)?.status === "owner") tellGroup(s, k, p.group, "delete", { id });
 }
 
 /** Paylaşımın kalan ömrünü şu andan başlayarak değiştirir. */
@@ -376,11 +418,11 @@ export function toggleReact(s: State, k: Keys, postId: string) {
 }
 
 const tellGroup = (s: State, k: Keys, group: string, t: string, b: unknown, id = newId()) => {
-  for (const m of memberOf(s, group, k.id)?.members ?? []) if (m.sign !== k.id) queue(s, cardOf(s, m.sign)!, t, b, id);
+  for (const m of memberOf(s, group, k.id)?.members ?? []) if (m.sign !== k.id && !get(s.blocked, m.sign)) queue(s, cardOf(s, m.sign)!, t, b, id);
 };
 
 export function addGroupReply(s: State, k: Keys, postId: string, raw: string) {
-  const text = clean(raw, MAX_POST);
+  const text = compose(raw, MAX_POST);
   const p = get(s.posts, postId);
   if (!text || !p?.group || !memberOf(s, p.group, k.id)) return;
   const id = newId();
@@ -391,7 +433,7 @@ export function addGroupReply(s: State, k: Keys, postId: string, raw: string) {
 
 /** Yanıtlar yalnızca paylaşan ile yanıtlayan arasındadır. */
 export function addReply(s: State, postId: string, peer: string, raw: string) {
-  const text = clean(raw, MAX_POST);
+  const text = compose(raw, MAX_POST);
   const c = get(s.contacts, peer);
   if (!text || !c || !get(s.posts, postId)) return;
   const id = queue(s, c, "reply", { post: postId, text });
@@ -399,14 +441,35 @@ export function addReply(s: State, postId: string, peer: string, raw: string) {
   s.replies[id] = { u: ts, post: postId, peer, mine: true, ts, text };
 }
 
-export function sendDm(s: State, peer: string, raw: string) {
-  const text = clean(raw, MAX_TEXT);
+export const dmDaysFor = (s: State, peer: string) => s.ttl[peer]?.days ?? s.privacy.dmDays;
+
+export function sendDm(s: State, peer: string, raw: string, img?: ImageRef, once = false) {
+  const text = compose(raw, MAX_TEXT);
   const c = get(s.contacts, peer);
-  if (!text || c?.status !== "active") return;
-  const days = s.ttl[peer]?.days ?? s.privacy.dmDays;
-  const id = queue(s, c, "dm", { text, days });
+  if ((!text && !img) || c?.status !== "active") return;
+  const days = dmDaysFor(s, peer);
+  const only = once && img ? { once: true as const } : {};
+  // Bir kez açılan fotoğrafta silme anahtarı alıcıya da gider: açtığı an sunucudaki kopyayı o siler.
+  const id = queue(s, c, "dm", { text, days, img: only.once ? img : imageFrom(img), ...only });
   const ts = tick();
-  s.dms[id] = { u: ts, peer, mine: true, ts, text, exp: expiry(ts, days) };
+  s.dms[id] = { u: ts, peer, mine: true, ts, text, exp: expiry(ts, days), img, ...only };
+}
+
+export function deleteDm(s: State, id: string, everyone: boolean) {
+  const d = get(s.dms, id);
+  if (!d) return;
+  tomb(s.dms, id, tick());
+  const c = get(s.contacts, d.peer);
+  if (everyone && d.mine && c?.status === "active") queue(s, c, "undm", { id });
+}
+
+/** Bir kez açılan fotoğrafı açılmış sayar: bizdeki bağlantısı silinir, gönderene haber gider. */
+export function markOpened(s: State, id: string) {
+  const d = get(s.dms, id);
+  if (!d?.once || d.mine || !d.img) return;
+  s.dms[id] = { ...d, u: tick(), img: undefined, opened: true };
+  const c = get(s.contacts, d.peer);
+  if (c?.status === "active") queue(s, c, "opened", { id });
 }
 
 export function rename(s: State, raw: string) {
@@ -461,7 +524,7 @@ export const deleteCircle = (s: State, id: string) => tomb(s.circles, id, tick()
 /** İmzası doğrulanmış bir mesajı uygular. Tanınmayan ya da izinsiz olan her şey yok sayılır. */
 export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
   const { from, b } = m;
-  if (from === k.id || m.ts < now - STALE_DAYS * DAY) return;
+  if (from === k.id || m.ts < now - STALE_DAYS * DAY || get(s.blocked, from)) return;
   const ts = Math.min(m.ts, now);
   const old = Object.hasOwn(s.contacts, from) ? s.contacts[from] : undefined;
   const c = old && !old.del ? old : undefined;
@@ -518,10 +581,10 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     }
     case "post": {
       const text = clean(b.text, MAX_POST);
-      const img = isImage(b.img) ? { id: b.img.id, key: b.img.key, w: b.img.w, h: b.img.h } : undefined;
+      const img = imageFrom(b.img);
       if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !validExp(b.exp, now)) return;
       // Grup alanı buraya ulaştıysa o grubun üyesi değiliz.
-      if (b.group === undefined) s.posts[m.id] = { u: now, from, ts, text, img, exp: b.exp };
+      if (b.group === undefined) s.posts[m.id] = { u: now, from, ts, text, img, bg: bgFrom(b.bg), exp: b.exp };
       return;
     }
     case "delete":
@@ -556,18 +619,32 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     }
     case "dm": {
       const text = clean(b.text, MAX_TEXT);
-      if (!text || !validDays(b.days) || Object.hasOwn(s.dms, m.id)) return;
+      const img = imageFrom(b.img);
+      if ((!text && !img) || !validDays(b.days) || Object.hasOwn(s.dms, m.id)) return;
       const exp = expiry(ts, b.days);
       if (expired(exp, now)) return;
-      s.dms[m.id] = { u: now, peer: from, mine: false, ts, text, exp };
+      const only = img && b.once === true ? { once: true as const } : {};
+      if (img && only.once && /^[\w-]{22}$/.test(b.img.del)) img.del = b.img.del;
+      s.dms[m.id] = { u: now, peer: from, mine: false, ts, text, exp, img, ...only };
+      return;
+    }
+    case "undm":
+    case "opened": {
+      const d = typeof b.id === "string" ? get(s.dms, b.id) : undefined;
+      if (d?.peer !== from) return;
+      if (m.t === "undm" && !d.mine) tomb(s.dms, b.id, now);
+      if (m.t === "opened" && d.mine && d.once) s.dms[b.id] = { ...d, u: Math.max(now, d.u + 1), img: undefined, opened: true };
       return;
     }
   }
 }
 
-export const isImage = (i: any): i is ImageRef =>
-  !!i && /^[A-Za-z0-9_-]{22}$/.test(i.id) && /^[A-Za-z0-9_-]{43}$/.test(i.key) &&
-  [i.w, i.h].every((n) => Number.isInteger(n) && n > 0 && n <= 4096);
+/** Gelen görsel bilgisini doğrular; silme anahtarını dışarıda bırakır. */
+export const imageFrom = (i: any): ImageRef | undefined =>
+  i && /^[A-Za-z0-9_-]{22}$/.test(i.id) && /^[A-Za-z0-9_-]{43}$/.test(i.key) && [i.w, i.h].every((n) => Number.isInteger(n) && n > 0 && n <= 4096)
+    ? { id: i.id, key: i.key, w: i.w, h: i.h }
+    : undefined;
+export const bgFrom = (v: unknown) => (ebruOf(v) ? (v as string) : undefined);
 
 export const unread = (s: State, peer: string) =>
   live(s.dms).filter(([, d]) => d.peer === peer && !d.mine && d.u > (s.reads[peer]?.u ?? 0)).length;

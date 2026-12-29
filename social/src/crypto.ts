@@ -3,6 +3,7 @@ import nacl from "tweetnacl";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 as sha256raw, sha512 } from "@noble/hashes/sha2.js";
 import { scryptAsync } from "@noble/hashes/scrypt.js";
+import { ml_kem768_x25519 as kem } from "@noble/post-quantum/hybrid.js";
 import { generateMnemonic, mnemonicToEntropy, validateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
 
@@ -45,7 +46,8 @@ export const newId = () => b64(random(16));
 export interface Keys {
   /** Sosyal kimlik. Sunucu bunu hiçbir zaman görmez. */
   sign: nacl.SignKeyPair;
-  box: nacl.BoxKeyPair;
+  /** Zarfların kilitlendiği anahtar: X25519 ile ML-KEM-768 birlikte (X-Wing). İkisi de kırılmadan zarf açılmaz. */
+  box: { publicKey: Uint8Array; secretKey: Uint8Array };
   /** Sunucudaki posta kutusunun sahibi olduğunu kanıtlar; sosyal kimlikten bağımsızdır. */
   mailbox: nacl.SignKeyPair;
   vault: Uint8Array;
@@ -64,7 +66,7 @@ export function deriveKeys(phrase: string): Keys {
   const sign = nacl.sign.keyPair.fromSeed(sub("sign"));
   return {
     sign,
-    box: nacl.box.keyPair.fromSecretKey(sub("box")),
+    box: kem.keygen(sub("kem")),
     mailbox: nacl.sign.keyPair.fromSeed(sub("mailbox")),
     vault: sub("vault"),
     id: b64(sign.publicKey),
@@ -140,10 +142,64 @@ export async function unlockWithPassword(blob: string, password: string): Promis
 const stretch = (password: string, salt: Uint8Array) =>
   scryptAsync(utf8(password.normalize("NFKC")), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: 32 });
 
+/* ---------- Cihaz kaydı ---------- */
+
+// Biçimi `tuz.asıl.yedek`. İkinci bölme panik parolasınındır; parola belirlenmemişse rastgele baytlarla doludur.
+// İki durum aynı göründüğü için kayda bakan biri panik parolası olup olmadığını anlayamaz.
+const PANIC = "panik\n";
+const slot = (text: string, key: Uint8Array) => b64(lock(utf8(text), key));
+const peek = (data: string, key: Uint8Array) => {
+  try {
+    return fromUtf8(unlock(unb64(data), key));
+  } catch {
+    return null;
+  }
+};
+
+/** `lockWithPassword` çıktısını cihazda saklanacak kayda çevirir. */
+export const deviceBox = (locked: string) => `${locked}.${b64(random(unb64(locked.split(".")[1]!).length))}`;
+
+export interface Opened {
+  phrase: string;
+  /** Panik parolası girildiyse: gösterilecek ad. Kelimeler ve kayıt yeni, boş bir hesabındır. */
+  decoy?: { name: string; box: string };
+}
+export async function openDevice(box: string, password: string): Promise<Opened> {
+  const [salt, main, spare] = box.split(".") as [string, string, string];
+  const key = await stretch(password, unb64(salt));
+  const phrase = peek(main, key);
+  const panic = peek(spare, key);
+  if (panic?.startsWith(PANIC)) {
+    const fresh = createPhrase();
+    return { phrase: fresh, decoy: { name: panic.slice(PANIC.length), box: deviceBox(`${salt}.${slot(fresh, key)}`) } };
+  }
+  if (phrase === null) throw new Error("Parola yanlış.");
+  return { phrase };
+}
+
+/** Panik parolasını belirler. `name`, açılacak boş hesabın adıdır. */
+export async function setPanic(box: string, password: string, name: string): Promise<string> {
+  const [salt, main] = box.split(".") as [string, string];
+  const key = await stretch(password, unb64(salt));
+  if (peek(main, key) !== null) throw new Error("Panik parolası asıl parolandan farklı olmalı.");
+  return `${salt}.${main}.${slot(PANIC + name, key)}`;
+}
+
+export const clearPanic = (box: string) => deviceBox(box.split(".").slice(0, 2).join("."));
+
+/** Asıl parolayı değiştirir, panik parolasını korur. */
+export async function changeDevice(box: string, phrase: string, password: string): Promise<string> {
+  const [salt, , spare] = box.split(".") as [string, string, string];
+  const key = await stretch(password, unb64(salt));
+  if (peek(spare, key) !== null) throw new Error("Bu, panik parolan. Asıl parolan farklı olmalı.");
+  return `${salt}.${slot(phrase, key)}.${spare}`;
+}
+
 /* ---------- Kart ve davet kodu ---------- */
 
 export interface Card {
   sign: string;
+  /** Şifreleme anahtarının özeti. Anahtarın kendisi sunucudan alınır, bu özetle doğrulanır. */
   box: string;
   mb: string;
   /** Posta kutusuna bırakma izni. Yalnızca davet edilenler ve arkadaşlar bilir. */
@@ -211,20 +267,26 @@ export interface Message {
 }
 
 const SIG = "perde-msg-v1\n";
+export const BOX_KEY = kem.lengths.publicKey!;
+const HEAD = kem.lengths.cipherText!;
+/** Her zarfın anahtarı yalnızca bir kez kullanıldığı için sabit olabilir. */
+const NONCE = new Uint8Array(24);
 
-export function seal(keys: Keys, to: Pick<Card, "sign" | "box">, msg: Pick<Message, "id" | "t" | "ts" | "b">): Uint8Array {
+export const boxPrint = (key: Uint8Array) => b64(sha256(key));
+
+/** `boxKey`: alıcının tam şifreleme anahtarı; özeti `to.box` ile tutmalıdır. */
+export function seal(keys: Keys, to: Pick<Card, "sign" | "box">, boxKey: Uint8Array, msg: Pick<Message, "id" | "t" | "ts" | "b">): Uint8Array {
+  if (boxPrint(boxKey) !== to.box) throw new Error("Alıcının anahtarı doğrulanamadı.");
   const m = JSON.stringify({ ...msg, from: keys.id, to: to.sign });
   const s = b64(nacl.sign.detached(utf8(SIG + m), keys.sign.secretKey));
-  const eph = nacl.box.keyPair();
-  const nonce = random(24);
-  const ct = nacl.box(pad(utf8(JSON.stringify({ m, s }))), nonce, unb64(to.box), eph.secretKey);
-  return concat(eph.publicKey, nonce, ct);
+  const { cipherText, sharedSecret } = kem.encapsulate(boxKey);
+  return concat(cipherText, nacl.secretbox(pad(utf8(JSON.stringify({ m, s }))), NONCE, sharedSecret));
 }
 
 /** Geçersiz, başkasına yazılmış ya da imzası tutmayan zarf için null döner. */
 export function openSeal(keys: Keys, env: Uint8Array): Message | null {
   try {
-    const plain = nacl.box.open(env.subarray(56), env.subarray(32, 56), env.subarray(0, 32), keys.box.secretKey);
+    const plain = nacl.secretbox.open(env.subarray(HEAD), NONCE, kem.decapsulate(env.subarray(0, HEAD), keys.box.secretKey));
     if (!plain) return null;
     const { m, s } = JSON.parse(fromUtf8(unpad(plain)));
     const msg = JSON.parse(m) as Message;

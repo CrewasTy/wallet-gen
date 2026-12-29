@@ -3,11 +3,12 @@
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { netsFromEnv, nodeRequest } from "./nodes";
-import { authMessage, b64, isCard, newId, normalizePhone, random, sha256, unb64, utf8, verifyDetached } from "./crypto";
+import { BOX_KEY, authMessage, b64, fromUtf8, isCard, lock, newId, normalizePhone, random, sha256, unb64, unlock, utf8, verifyDetached } from "./crypto";
 
 const DAY = 86_400_000;
 const ENVELOPE_DAYS = 30;
 const IDLE_DAYS = 365;
+const LOCKER_DAYS = 2 * 365;
 const TOKEN_GRACE_DAYS = 30;
 const MAX_ENVELOPE = 80 * 1024;
 const MAX_VAULT = 32 * 1024 * 1024 + 64;
@@ -22,6 +23,7 @@ const CODE_TRIES = 5;
 const TICKET_TTL = 30 * 60_000;
 const FINDS_PER_DAY = 30;
 const NEVER = 9_999_999;
+const SCHEMA = 2;
 
 export type SendSms = (phone: string, text: string) => Promise<void> | void;
 
@@ -34,7 +36,7 @@ class HttpError extends Error {
 const SECURITY_HEADERS: Record<string, string> = {
   "content-security-policy":
     "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self' data:; img-src 'self' blob:; connect-src 'self'; " +
-    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   "referrer-policy": "no-referrer",
   "x-content-type-options": "nosniff",
   "x-robots-tag": "noindex",
@@ -63,22 +65,30 @@ export interface ServerOptions {
 
 export async function startServer(o: ServerOptions = {}) {
   const db = new Database(o.db ?? ":memory:", { create: true, strict: true });
+  const { user_version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
+  if (user_version !== SCHEMA && db.query("SELECT 1 FROM sqlite_master").get())
+    throw new Error("Veritabanı eski bir deneme sürümünden kalma. Dosyayı sil ya da DB ile başka bir ad ver.");
   db.exec(`
+    PRAGMA user_version = ${SCHEMA};
     PRAGMA journal_mode = WAL;
     PRAGMA secure_delete = ON;
-    CREATE TABLE IF NOT EXISTS mailbox (id TEXT PRIMARY KEY, day INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS mailbox (id TEXT PRIMARY KEY, day INTEGER NOT NULL, key BLOB);
     CREATE TABLE IF NOT EXISTS token (mb TEXT NOT NULL, hash TEXT NOT NULL, exp INTEGER, PRIMARY KEY (mb, hash));
     CREATE TABLE IF NOT EXISTS vault (mb TEXT PRIMARY KEY, version INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS envelope (id INTEGER PRIMARY KEY AUTOINCREMENT, mb TEXT NOT NULL, day INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE INDEX IF NOT EXISTS envelope_mb ON envelope (mb, id);
     CREATE TABLE IF NOT EXISTS blob (id TEXT PRIMARY KEY, exp INTEGER NOT NULL, del TEXT NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS phone (hash TEXT PRIMARY KEY, mb TEXT NOT NULL UNIQUE, backup TEXT NOT NULL, card TEXT);
-    CREATE TABLE IF NOT EXISTS locker (id TEXT PRIMARY KEY, data BLOB NOT NULL);
+    CREATE TABLE IF NOT EXISTS locker (id TEXT PRIMARY KEY, day INTEGER NOT NULL, data BLOB NOT NULL);
     CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
   `);
   db.query("INSERT OR IGNORE INTO meta (key, value) VALUES ('pepper', ?)").run(b64(random(32)));
   const pepper = o.pepper || db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'pepper'").get()!.value;
   const phoneHash = (phone: string) => createHmac("sha256", pepper).update(phone).digest("base64url");
+  // Parolayla kilitli yedekler ayrıca sunucu anahtarıyla sarılır: veritabanı çalınsa da parola denenemez.
+  const backupKey = new Uint8Array(createHmac("sha256", pepper).update("backup").digest());
+  const wrap = (backup: string) => b64(lock(utf8(backup), backupKey));
+  const unwrap = (data: string) => fromUtf8(unlock(unb64(data), backupKey));
 
   // Onay kodları yalnızca bellekte durur.
   const codes = new Map<string, { code: string; exp: number; tries: number; sent: number }>();
@@ -97,6 +107,7 @@ export async function startServer(o: ServerOptions = {}) {
     db.query("DELETE FROM envelope WHERE day < ?").run(d - ENVELOPE_DAYS);
     db.query("DELETE FROM blob WHERE exp < ?").run(d);
     db.query("DELETE FROM token WHERE exp < ?").run(d);
+    db.query("DELETE FROM locker WHERE day < ?").run(d - LOCKER_DAYS);
     for (const { id } of db.query<{ id: string }, [number]>("SELECT id FROM mailbox WHERE day < ?").all(d - IDLE_DAYS)) drop(id);
   });
   const drop = (id: string) => {
@@ -179,7 +190,7 @@ export async function startServer(o: ServerOptions = {}) {
   };
 
   const api = async (req: Request, path: string, ip: string): Promise<Response> => {
-    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|net))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
+    const route = `${req.method} ${path.replace(/^(\/api\/(?:send|blob|net|key))\/[A-Za-z0-9_-]+$/, "$1/:id")}`;
     const id = path.split("/")[3] ?? "";
     throttle(req, ip, route === "POST /api/blob" ? 10 : 1);
 
@@ -196,6 +207,11 @@ export async function startServer(o: ServerOptions = {}) {
         if (used + data.length > MAX_INBOX_BYTES) throw new HttpError(507, "Alıcının kutusu dolu.");
         db.query("INSERT INTO envelope (mb, day, data) VALUES (?, ?, ?)").run(id, today(), data);
         return Response.json({ ok: true });
+      }
+      case "GET /api/key/:id": {
+        const row = db.query<{ key: Uint8Array | null }, [string]>("SELECT key FROM mailbox WHERE id = ?").get(id);
+        if (!row?.key) throw new HttpError(404, "Alıcı bulunamadı.");
+        return new Response(row.key as BodyInit, { headers: { "content-type": "application/octet-stream" } });
       }
       case "POST /api/blob": {
         const days = Number(req.headers.get("x-days"));
@@ -275,7 +291,7 @@ export async function startServer(o: ServerOptions = {}) {
         const ticket = b64(random(32));
         tickets.set(ticket, { hash, exp: Date.now() + TICKET_TTL });
         const row = db.query<{ backup: string }, [string]>("SELECT backup FROM phone WHERE hash = ?").get(hash);
-        return Response.json({ ticket, backup: row?.backup ?? null });
+        return Response.json({ ticket, backup: row ? unwrap(row.backup) : null });
       }
 
       /* --- Kutu sahibinin uçları --- */
@@ -290,7 +306,7 @@ export async function startServer(o: ServerOptions = {}) {
         db.transaction(() => {
           // Numara başka hesaptaysa bağ kopar; o hesabın içeriğine erişim vermez.
           db.query("DELETE FROM phone WHERE hash = ? OR mb = ?").run(t.hash, mb);
-          db.query("INSERT INTO phone (hash, mb, backup, card) VALUES (?, ?, ?, NULL)").run(t.hash, mb, backup);
+          db.query("INSERT INTO phone (hash, mb, backup, card) VALUES (?, ?, ?, NULL)").run(t.hash, mb, wrap(backup));
           db.query("INSERT INTO mailbox (id, day) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day").run(mb, today());
         })();
         return Response.json({ ok: true });
@@ -301,7 +317,7 @@ export async function startServer(o: ServerOptions = {}) {
 
       /* --- Cüzdanla giriş: kelimelerden türeyen anahtarla açılan kasa. Hangi hesaba ait olduğu bilinmez. --- */
       case "GET /api/locker": {
-        const row = db.query<{ data: Uint8Array }, [string]>("SELECT data FROM locker WHERE id = ?").get(auth(req, path, new Uint8Array()));
+        const row = db.query<{ data: Uint8Array }, [number, string]>("UPDATE locker SET day = ? WHERE id = ? RETURNING data").get(today(), auth(req, path, new Uint8Array()));
         if (!row) throw new HttpError(404, "Bu cüzdana bağlı hesap yok.");
         return new Response(row.data as BodyInit, { headers: { "content-type": "application/octet-stream" } });
       }
@@ -309,7 +325,7 @@ export async function startServer(o: ServerOptions = {}) {
         const body = await readBody(req, 2048);
         const key = auth(req, path, body);
         throttle(req, ip, 30);
-        db.query("INSERT INTO locker (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data").run(key, body);
+        db.query("INSERT INTO locker (id, day, data) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, data = excluded.data").run(key, today(), body);
         return Response.json({ ok: true });
       }
       case "DELETE /api/locker":
@@ -319,7 +335,7 @@ export async function startServer(o: ServerOptions = {}) {
       case "PUT /api/phone/backup": {
         const body = await readBody(req, 8192);
         const mb = auth(req, path, body);
-        if (!db.query("UPDATE phone SET backup = ? WHERE mb = ?").run(backupOf(json(body).backup), mb).changes)
+        if (!db.query("UPDATE phone SET backup = ? WHERE mb = ?").run(wrap(backupOf(json(body).backup)), mb).changes)
           throw new HttpError(409, "Numaran bu hesaba bağlı değil. Önce numaranı onayla.");
         return Response.json({ ok: true });
       }
@@ -344,18 +360,29 @@ export async function startServer(o: ServerOptions = {}) {
         if (!row?.card) throw new HttpError(404, "Bu numarayla bulunabilen biri yok.");
         return Response.json({ card: JSON.parse(row.card) });
       }
+      /* Bu hesap hakkında tutulan her şey; "Gizlilik raporu" sayfasında gösterilir. */
+      case "GET /api/me": {
+        const mb = auth(req, path, new Uint8Array());
+        known(mb);
+        const vault = db.query<{ size: number; sample: Uint8Array }, [string]>("SELECT LENGTH(data) size, SUBSTR(data, 1, 48) sample FROM vault WHERE mb = ?").get(mb);
+        const inbox = db.query<{ count: number; size: number }, [string]>("SELECT COUNT(*) count, COALESCE(SUM(LENGTH(data)), 0) size FROM envelope WHERE mb = ?").get(mb);
+        const phone = db.query<{ hash: string; card: string | null }, [string]>("SELECT hash, card FROM phone WHERE mb = ?").get(mb);
+        return Response.json({
+          day: today(), inbox, vault: { size: vault?.size ?? 0, sample: vault ? b64(vault.sample) : "" },
+          phone: phone && { hash: phone.hash, listed: phone.card !== null },
+        });
+      }
       case "PUT /api/mailbox": {
-        const body = await readBody(req, 1024);
+        const body = await readBody(req, 4096);
         const mb = auth(req, path, body);
-        let hash: unknown;
-        try {
-          hash = JSON.parse(new TextDecoder().decode(body)).tokenHash;
-        } catch {}
-        if (typeof hash !== "string" || !/^[\w-]{43}$/.test(hash)) throw new HttpError(400, "Geçersiz istek.");
+        const { tokenHash: hash, key } = json(body);
+        if (typeof hash !== "string" || !/^[\w-]{43}$/.test(hash) || typeof key !== "string" || !/^[\w-]+$/.test(key)) throw new HttpError(400, "Geçersiz istek.");
+        const box = unb64(key);
+        if (box.length !== BOX_KEY) throw new HttpError(400, "Geçersiz istek.");
         // Numarasız hesap da açılabilir; toplu üretimi yavaşlatmak için pahalı sayılır.
         if (!db.query("SELECT 1 FROM mailbox WHERE id = ?").get(mb)) throttle(req, ip, 60);
         db.transaction(() => {
-          db.query("INSERT INTO mailbox (id, day) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day").run(mb, today());
+          db.query("INSERT INTO mailbox (id, day, key) VALUES (?, ?, ?) ON CONFLICT (id) DO UPDATE SET day = excluded.day, key = excluded.key").run(mb, today(), box);
           // Eski anahtar kısa süre daha geçerli kalır: iki arkadaş aynı anda yenilerse birbirine ulaşabilsin.
           db.query("UPDATE token SET exp = ? WHERE mb = ? AND exp IS NULL AND hash <> ?").run(today() + TOKEN_GRACE_DAYS, mb, hash);
           db.query("INSERT INTO token (mb, hash, exp) VALUES (?, ?, NULL) ON CONFLICT DO UPDATE SET exp = NULL").run(mb, hash);
@@ -439,6 +466,7 @@ export async function startServer(o: ServerOptions = {}) {
   return {
     url: `http://${server.hostname}:${server.port}`,
     db,
+    sweep,
     stop() {
       timers.forEach(clearInterval);
       server.stop(true);

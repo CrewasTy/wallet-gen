@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useState } from "preact/hooks";
-import { encode } from "uqr";
+import { useEffect, useState } from "preact/hooks";
 import {
   type Asset, type Draft, type SentTx, type WalletView as View, WalletNet, exact, hasWallet, loadView, nativeOf, openWallet,
   type PayProof, type Price, addTx, assetById, priceText, removeWallet, show, storeWallet,
@@ -7,7 +6,7 @@ import {
 import type { Client } from "../client";
 import { deviceKey } from "./gate";
 import { unlockWithPassword } from "../crypto";
-import { Confirm, CopyButton, ErrorLine, Modal, Page, ago, useTask } from "./ui";
+import { Confirm, CopyButton, ErrorLine, Modal, Page, Qr, ago, useTask } from "./ui";
 import { MakePhrase, Phrase } from "./words";
 
 const net = new WalletNet();
@@ -316,11 +315,9 @@ export function Pay({ vault, price, title, proof, onClose }: { vault: Uint8Array
 }
 
 function Receive({ address, asset, onClose }: { address: string; asset: Asset; onClose: () => void }) {
-  const qr = useMemo(() => encode(address, { border: 2 }), [address]);
-  const path = qr.data.flatMap((row, y) => row.map((on, x) => (on ? `M${x} ${y}h1v1h-1z` : ""))).join("");
   return (
     <Modal title={`${asset.symbol} al`} onClose={onClose}>
-      <svg class="qr" viewBox={`0 0 ${qr.size} ${qr.size}`} role="img" aria-label="Adresinin karekodu" shape-rendering="crispEdges"><path d={path} /></svg>
+      <Qr text={address} label="Adresinin karekodu" />
       <p class="address">{address}</p>
       <p>{asset.symbol} yalnızca {asset.net.name} ağından gönderilmeli. Başka ağdan gönderilen para kaybolabilir.</p>
       <div class="stack">

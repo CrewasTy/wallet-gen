@@ -1,12 +1,13 @@
 // Sunucuyla konuşan motor. Tarayıcı arayüzünden bağımsızdır, bu yüzden testlerde aynen çalışır.
 import {
-  type Keys, authMessage, b64, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, newId, normalizePhone, openSeal, random, seal, sha256, signDetached,
-  unb64, unlock, utf8,
+  type Card, type Keys, type Locker, authMessage, b64, boxPrint, deriveKeys, fromUtf8, isCard, lock, lockWithPassword, lockerSeed, newId, normalizePhone,
+  openLocker, openSeal, random, seal, sha256, signDetached, unb64, unlock, utf8,
 } from "./crypto";
-import { type Card, type Locker, lockerSeed, openLocker } from "./crypto";
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
-import { type ImageRef, cardOf, setLocker, type OutItem, type Privacy, type State, announceSeen, apply, get, live, merge, myCard, newState, prune, queue, friends, serialize, setPhone, setPrivacy, upgrade } from "./state";
-
+import {
+  type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, cardOf, friends, live, merge, myCard, newState, prune, queue, serialize, setLocker,
+  setLook, setPhone, setPrivacy, upgrade,
+} from "./state";
 import type { Price } from "./wallet";
 
 export class ApiError extends Error {
@@ -22,9 +23,21 @@ export interface Ticket {
   backup: string | null;
 }
 
+/** Sunucunun bu hesap hakkında tuttuğu her şey. */
+export interface ServerView {
+  /** Son etkin olunan gün (1970'ten beri gün sayısı); saat tutulmaz. */
+  day: number;
+  /** Kasanın boyutu ve ilk baytları: sunucunun gördüğü hali. */
+  vault: { size: number; sample: string };
+  inbox: { count: number; size: number };
+  phone: { hash: string; listed: boolean } | null;
+}
+
 export type Verify = (price: Price, hash: string, text: string, sig: string) => Promise<boolean | null>;
 
 const SEEN_EVERY = 15 * 60_000;
+/** Cüzdanla giriş kaydı iki yıl kullanılmazsa silinir. Rastgele bir anda, ortalama birkaç saatlik kullanımda bir yenilenir. */
+const LOCKER_ODDS = 1 / 3000;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -38,6 +51,7 @@ export class Client {
   private version = 0;
   private registered = "";
   private listed = "";
+  private boxKeys = new Map<string, Uint8Array>();
   private seenAt = 0;
   private dirty = false;
   private closed = false;
@@ -79,10 +93,14 @@ export class Client {
     const seed = lockerSeed(words);
     if (this.state.locker.seed === seed) return;
     if (await Client.phraseByWallet(words, this.origin)) throw new Error("Bu cüzdan başka bir hesaba bağlı.");
-    const l: Locker = openLocker(seed);
-    await signedSend(l.sign, this.origin, "PUT", "/api/locker", lock(utf8(this.phrase), l.key));
+    await this.saveLocker(seed);
     await this.dropLocker();
     await this.mutate((s) => setLocker(s, seed));
+  }
+
+  private saveLocker(seed: string) {
+    const l: Locker = openLocker(seed);
+    return signedSend(l.sign, this.origin, "PUT", "/api/locker", lock(utf8(this.phrase), l.key));
   }
 
   private async dropLocker() {
@@ -111,12 +129,24 @@ export class Client {
 
   /** `t` yoksa hesap numarasız açılır. `backup`: kurtarma ifadesinin parolayla şifrelenmiş hali; yeni cihazda telefonla girişi sağlar. */
   static async create(phrase: string, name: string, t: Ticket | null, backup: string, privacy: Partial<Privacy> = {}, origin = "") {
-    const c = new Client(phrase, origin);
-    c.state = newState(name, t?.phone);
+    const c = Client.blank(phrase, name, origin, t?.phone);
     c.state.privacy = { ...c.state.privacy, ...privacy, u: Date.now() };
-    c.dirty = true;
     if (t) await c.bindPhone(t, backup);
     await c.exclusive(() => c.persist());
+    return c;
+  }
+
+  private static blank(phrase: string, name: string, origin: string, phone?: string) {
+    const c = new Client(phrase, origin);
+    c.state = newState(name, phone);
+    c.dirty = true;
+    return c;
+  }
+
+  /** Panik parolasıyla açılan boş hesap. Bağlantı yokken de açılır; sunucudaki kaydı ilk eşitlemede tamamlanır. */
+  static async decoy(phrase: string, name: string, origin = "") {
+    const c = Client.blank(phrase, name, origin);
+    await c.exclusive(() => c.persist()).catch(() => {});
     return c;
   }
 
@@ -139,11 +169,15 @@ export class Client {
     await this.mutate((s) => setPhone(s, t.phone));
   }
 
-  /** Parolayı değiştirir ve cihazda saklanacak yeni şifreli anahtarı döner. */
-  async changePassword(password: string): Promise<string> {
+  /** Yeni cihazda telefonla girişte sorulacak parolayı değiştirir. */
+  async changePassword(password: string) {
+    if (!this.state.me.phone) return;
     const backup = await lockWithPassword(this.phrase, password);
-    if (this.state.me.phone) await this.signed("PUT", "/api/phone/backup", utf8(JSON.stringify({ backup })));
-    return backup;
+    await this.signed("PUT", "/api/phone/backup", utf8(JSON.stringify({ backup })));
+  }
+
+  async serverView(): Promise<ServerView> {
+    return (await this.signed("GET", "/api/me")).json() as Promise<ServerView>;
   }
 
   setPrivacy(patch: Partial<Omit<Privacy, "u">>) {
@@ -184,11 +218,19 @@ export class Client {
     return result;
   }
 
+  /** Hemen uygular, arka planda kaydeder. Görünüm gibi hata vermeyen tek kayıtlık ayarlar için. */
+  tweak(fn: (s: State) => void) {
+    fn(this.state);
+    this.onChange();
+    return this.mutate(() => {});
+  }
+
   /** Posta kutusunu boşaltır. Zarflar ancak kasa kaydedildikten sonra sunucudan silinir. */
   async sync(): Promise<void> {
     if (this.closed) return;
     try {
       await this.exclusive(async () => {
+        if (!this.registered) await this.persist();
         for (let more = true; more; ) {
           const box = await this.signed("GET", "/api/inbox");
           const { version, items, more: rest } = (await box.json()) as {
@@ -218,6 +260,19 @@ export class Client {
       throw e;
     }
     await this.flush();
+    const { seed } = this.state.locker;
+    if (seed && Math.random() < LOCKER_ODDS) await this.saveLocker(seed).catch(() => {});
+  }
+
+  /** Alıcının şifreleme anahtarını sunucudan alır; özeti kartındakiyle tutmazsa kullanmaz. */
+  private async boxKeyOf(card: Card): Promise<Uint8Array> {
+    let key = this.boxKeys.get(card.box);
+    if (!key) {
+      key = new Uint8Array(await (await this.request("GET", `/api/key/${card.mb}`)).arrayBuffer());
+      if (boxPrint(key) !== card.box) throw new ApiError(409, "Alıcının anahtarı doğrulanamadı.");
+      this.boxKeys.set(card.box, key);
+    }
+    return key;
   }
 
   flush(): Promise<void> {
@@ -243,7 +298,7 @@ export class Client {
       for (const [oid, item] of batch) {
         const card = cardOf(this.state, item.card.sign) ?? item.card;
         try {
-          await this.request("POST", `/api/send/${card.mb}`, seal(this.keys, card, item.msg), { "x-token": card.token });
+          await this.request("POST", `/api/send/${card.mb}`, seal(this.keys, card, await this.boxKeyOf(card), item.msg), { "x-token": card.token });
           done.add(oid);
         } catch (e) {
           if (!(e instanceof ApiError)) this.onStatus(false);
@@ -287,13 +342,22 @@ export class Client {
     return unlock(new Uint8Array(await res.arrayBuffer()), unb64(ref.key));
   }
 
-  async deleteImage(ref: ImageRef) {
-    if (ref.del) await this.request("DELETE", `/api/blob/${ref.id}`, undefined, { "x-delete": ref.del }).catch(() => {});
+  async deleteImage(ref?: ImageRef) {
+    if (ref?.del) await this.request("DELETE", `/api/blob/${ref.id}`, undefined, { "x-delete": ref.del }).catch(() => {});
+  }
+
+  /** Arka plan fotoğrafını değiştirir. Fotoğraf kasada değil, ayrı bir şifreli dosyada durur. */
+  async setWallPhoto(bytes: Uint8Array, w: number, h: number) {
+    const photo = await this.uploadImage(bytes, w, h, 0);
+    const old = this.state.look.photo;
+    await this.mutate((s) => setLook(s, { wall: "photo", photo }));
+    await this.deleteImage(old);
   }
 
   /** Arkadaşlara haber verir, sonra sunucudaki her şeyi siler. */
   async deleteAccount() {
-    for (const [, p] of live(this.state.posts)) if (p.img?.del) await this.deleteImage(p.img);
+    for (const [, x] of [...live(this.state.posts), ...live(this.state.dms)]) await this.deleteImage(x.img);
+    await this.deleteImage(this.state.look.photo);
     await this.mutate((s) => {
       leaveAll(s);
       for (const [, c] of friends(s)) queue(s, c, "bye", {});
@@ -327,7 +391,7 @@ export class Client {
   private async persist() {
     if (this.registered !== this.state.token.v) {
       const token = this.state.token.v;
-      await this.signed("PUT", "/api/mailbox", utf8(JSON.stringify({ tokenHash: b64(sha256(utf8(token))) })));
+      await this.signed("PUT", "/api/mailbox", utf8(JSON.stringify({ tokenHash: b64(sha256(utf8(token))), key: b64(this.keys.box.publicKey) })));
       this.registered = token;
     }
     // Numarayla bulunma açıksa davet kartı rehberde durur, kapalıysa sunucudan silinir.

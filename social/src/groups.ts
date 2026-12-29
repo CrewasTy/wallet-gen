@@ -1,7 +1,7 @@
 // Özel gruplar. Üyelik kararını grubun sahibinin uygulaması verir; sunucu grubun varlığını bile bilmez.
 import { type Card, type Keys, type Message, b64, decodeInvite, encodeInvite, fromUtf8, isCard, isToken, newId, unb64, utf8 } from "./crypto";
 import {
-  DAY, MAX_NAME, MAX_POST, type State, cardOf, clean, get, isImage, live, myCard, queue, tick, tomb, validExp,
+  DAY, MAX_NAME, MAX_POST, type State, bgFrom, cardOf, clean, get, imageFrom, live, myCard, queue, tick, tomb, validExp,
 } from "./state";
 import type { Price } from "./wallet";
 
@@ -138,6 +138,7 @@ export function rejectJoin(s: State, id: string, person: string, reason = "denie
 function dropGroupContent(s: State, id: string, person?: string) {
   const now = tick();
   for (const [pid, p] of live(s.posts)) if (p.group === id && (!person || p.from === person)) tomb(s.posts, pid, now);
+  for (const [rid, r] of live(s.replies)) if (person && r.group === id && r.peer === person) tomb(s.replies, rid, now);
 }
 
 export function removeMember(s: State, k: Keys, id: string, person: string) {
@@ -160,6 +161,26 @@ export function leaveGroup(s: State, k: Keys, id: string) {
   dropGroupContent(s, id);
   tomb(s.groups, id, tick());
 }
+
+/** Engellenen kişiyle ortak grup bağlarını koparır. */
+export function cutTies(s: State, k: Keys, person: string) {
+  for (const [id, g] of live(s.groups)) {
+    if (g.owner === person) leaveGroup(s, k, id);
+    else if (g.status === "owner") rejectJoin(s, id, person), removeMember(s, k, id, person);
+    dropGroupContent(s, id, person);
+  }
+}
+
+/** Paylaşımı grubun sahibine bildirir. */
+export function reportPost(s: State, postId: string, why: string) {
+  const p = get(s.posts, postId);
+  const g = p?.group ? get(s.groups, p.group) : undefined;
+  if (g?.status === "member") queue(s, cardOf(s, g.owner) ?? g.card, "greport", { g: p!.group, post: postId, why: clean(why, MAX_ABOUT) });
+}
+export const closeReports = (s: State, postId: string) => {
+  for (const [key, r] of live(s.reports)) if (r.post === postId) tomb(s.reports, key, tick());
+};
+
 /** Hesap silinirken. */
 export const leaveAll = (s: State) => {
   for (const [id, g] of live(s.groups)) leaveGroup(s, { id: g.status === "owner" ? g.owner : "" } as Keys, id);
@@ -253,10 +274,11 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
     if (!ID.test(gid) || !memberOf(s, gid, k.id) || !memberOf(s, gid, from)) return true;
     if (m.t === "post") {
       const text = clean(b.text, MAX_POST);
-      const img = isImage(b.img) ? { id: b.img.id, key: b.img.key, w: b.img.w, h: b.img.h } : undefined;
-      if (!Object.hasOwn(s.posts, m.id) && (text || img) && validExp(b.exp, now)) s.posts[m.id] = { u: now, from, ts, text, img, exp: b.exp, group: gid };
+      const img = imageFrom(b.img);
+      if (!Object.hasOwn(s.posts, m.id) && (text || img) && validExp(b.exp, now)) s.posts[m.id] = { u: now, from, ts, text, img, bg: bgFrom(b.bg), exp: b.exp, group: gid };
     } else if (m.t === "delete") {
-      if (target!.from === from) tomb(s.posts, about, now);
+      // Grubun sahibi kurallara uymayan paylaşımı da kaldırabilir.
+      if (target!.from === from || get(s.groups, gid)?.owner === from) tomb(s.posts, about, now);
     } else if (m.t === "expire") {
       if (target!.from === from && validExp(b.exp, now)) s.posts[about] = { ...target!, u: Math.max(now, target!.u + 1), exp: b.exp };
     } else if (m.t === "react") {
@@ -269,7 +291,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
     return true;
   }
 
-  if (!["ginvite", "gjoin", "gpay", "gleave", "gname", "ginfo", "goffer", "gno"].includes(m.t)) return false;
+  if (!["ginvite", "gjoin", "gpay", "gleave", "gname", "greport", "ginfo", "goffer", "gno"].includes(m.t)) return false;
   const id = b.g;
   if (typeof id !== "string" || !ID.test(id)) return true;
   const g = get(s.groups, id);
@@ -311,6 +333,9 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
     } else if (m.t === "gname") {
       const name = clean(b.name, MAX_NAME);
       if (name && g.members.some((x) => x.sign === from)) publish(s, k, id, { members: g.members.map((x) => (x.sign === from ? { ...x, name } : x)) });
+    } else if (m.t === "greport") {
+      const p = typeof b.post === "string" ? get(s.posts, b.post) : undefined;
+      if (p?.group === id && g.members.some((x) => x.sign === from)) s.reports[`${b.post}.${from}`] = { u: now, group: id, post: b.post, from, why: clean(b.why, MAX_ABOUT) };
     }
     return true;
   }

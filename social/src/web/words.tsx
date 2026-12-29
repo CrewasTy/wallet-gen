@@ -1,7 +1,7 @@
 // Kelime ifadesi oluşturma: hem hesap hem cüzdan için ortak adımlar.
 import { useState } from "preact/hooks";
 import { type WordCount, createPhrase } from "../crypto";
-import { CopyButton, ErrorLine, useTask } from "./ui";
+import { CopyButton, ErrorLine, Segments, useTask } from "./ui";
 
 export const Phrase = ({ phrase }: { phrase: string }) => <ol class="phrase">{phrase.split(" ").map((w, i) => <li key={i}>{w}</li>)}</ol>;
 
@@ -37,15 +37,7 @@ export function MakePhrase({ intro, onDone, onBack }: { intro: string; onDone: (
   return (
     <div class="flow">
       <p>{intro}</p>
-      <fieldset class="segments">
-        <legend>Kaç kelime olsun</legend>
-        {([12, 15] as const).map((n) => (
-          <label key={n}>
-            <input type="radio" name="words" checked={count === n} onChange={() => (setCount(n), setPhrase(createPhrase(n)))} />
-            {n} kelime
-          </label>
-        ))}
-      </fieldset>
+      <Segments legend="Kaç kelime olsun" value={count} options={[[12, "12 kelime"], [15, "15 kelime"]]} onChange={(n) => (setCount(n), setPhrase(createPhrase(n)))} />
       <Phrase phrase={phrase} />
       <div class="stack">
         <button type="button" class="primary" onClick={() => setAsk(1 + Math.floor(Math.random() * count))}>Yazdım, devam et</button>

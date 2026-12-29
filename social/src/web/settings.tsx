@@ -1,44 +1,69 @@
 import { useState } from "preact/hooks";
 import type { Client, Ticket } from "../client";
-import { lockWithPassword, unlockWithPassword } from "../crypto";
+import { changeDevice, clearPanic, lockWithPassword, openDevice, setPanic } from "../crypto";
+import { exportData } from "../export";
 import * as S from "../state";
 import { hasWallet, openWallet, relockWallet } from "../wallet";
 import type { Props } from "./app";
 import { PasswordField, deviceKey, saveDevice, walletWarning, wipeDevice } from "./gate";
-import { Confirm, Days, ErrorLine, Modal, Page, PhoneSteps, useTask } from "./ui";
+import { LookPage } from "./look";
+import { ReportPage } from "./report";
+import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, PhoneSteps, useTask } from "./ui";
 
-export function Settings({ c, s, go, lock }: Props & { lock: () => void }) {
-  const [name, setName] = useState(s.me.name);
-  const [ask, setAsk] = useState<"device" | "account" | "phone" | "password" | "wallet" | "nophone" | "nowallet">();
-  const ways = [s.me.phone && "telefonun ve parolan", s.locker.seed && "cüzdan kelimelerin"].filter(Boolean).join(" ya da ") || "kurtarma kelimelerin";
-  const t = useTask();
-  const priv = useTask();
-  const save = (patch: Parameters<Client["setPrivacy"]>[0]) => void priv.run(() => c.setPrivacy(patch));
-  const toggle = (key: "findable" | "showPhone" | "lastSeen" | "readReceipts" | "requests", label: string, hint: string) => (
-    <label class="setting">
-      <input type="checkbox" checked={s.privacy[key]} disabled={priv.busy || (!s.me.phone && (key === "findable" || key === "showPhone"))} onChange={(e) => save({ [key]: e.currentTarget.checked })} />
-      <span>{label}<small>{hint}</small></span>
-    </label>
-  );
+export type Sub = Props & { onBack: () => void; lock: () => void };
+
+const PAGES = [
+  ["look", "drop", "Görünüm", "Arka plan ve tema", LookPage],
+  ["privacy", "eye", "Gizlilik", "Seni kim bulur, neyi görür, ne zaman silinir", PrivacyPage],
+  ["security", "key", "Giriş ve kilit", "Telefon, cüzdan, parola, panik parolası", SecurityPage],
+  ["report", "check", "Gizlilik raporu", "Sunucunun hakkında bildiği her şey", ReportPage],
+  ["account", "people", "Hesap", "Adın, verilerin, hesabı silme", AccountPage],
+] as const;
+
+export function Settings(p: Props & { id?: string; lock: () => void }) {
+  const { go, id, lock } = p;
+  const Open = PAGES.find(([key]) => key === id)?.[4];
+  if (Open) return <Open {...p} onBack={() => go("settings")} />;
   return (
     <>
       <Page title="Ayarlar" />
-      <form class="panel" onSubmit={(e) => {
-        e.preventDefault();
-        void t.run(() => c.mutate((st) => S.rename(st, name)));
-      }}>
-        <label>Adın<input required maxLength={S.MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} /></label>
-        <ErrorLine text={t.error} />
-        <div class="row"><button class="primary" disabled={t.busy || !name.trim() || name.trim() === s.me.name}>Adı kaydet</button></div>
-      </form>
+      <section class="list">
+        {PAGES.map(([key, icon, title, hint]) => (
+          <button type="button" class="person" key={key} onClick={() => go("settings", key)}>
+            <Icon name={icon} />
+            <span class="grow"><strong>{title}</strong><small>{hint}</small></span>
+            <Icon name="next" />
+          </button>
+        ))}
+      </section>
+      <button type="button" class="wide" onClick={lock}><Icon name="lock" />Şimdi kilitle</button>
+    </>
+  );
+}
+
+/* ---------- Gizlilik ---------- */
+
+function PrivacyPage({ c, s, onBack }: Sub) {
+  const t = useTask();
+  const save = (patch: Parameters<Client["setPrivacy"]>[0]) => void t.run(() => c.setPrivacy(patch));
+  const toggle = (key: "findable" | "showPhone" | "lastSeen" | "readReceipts" | "requests", label: string, hint: string) => (
+    <label class="setting">
+      <input type="checkbox" checked={s.privacy[key]} disabled={t.busy || (!s.me.phone && (key === "findable" || key === "showPhone"))} onChange={(e) => save({ [key]: e.currentTarget.checked })} />
+      <span>{label}<small>{hint}</small></span>
+    </label>
+  );
+  const blocked = S.live(s.blocked);
+  return (
+    <>
+      <Page title="Gizlilik" onBack={onBack} />
+      <ErrorLine text={t.error} />
       <section class="panel">
-        <h2>Gizlilik</h2>
+        <h2>Seni kim bulur, neyi görür</h2>
         {toggle("findable", "Numaramı bilenler beni bulabilsin", "Kapalıyken seni yalnızca davet bağlantın olanlar ekleyebilir.")}
         {toggle("showPhone", "Arkadaşlarım numaramı görsün", "Kapatırsan numaran arkadaşlarının uygulamasından kaldırılır.")}
         {toggle("requests", "Yeni arkadaşlık isteği alayım", "Kapalıyken gelen yeni istekler sana hiç gösterilmez.")}
         {toggle("lastSeen", "Son görülmem paylaşılsın", "Karşılıklıdır. Kapalıyken sen de kimseninkini göremezsin.")}
         {toggle("readReceipts", "Okundu bilgisi gönderilsin", "Karşılıklıdır. Kapalıyken sen de göremezsin.")}
-        <ErrorLine text={priv.error} />
       </section>
       <section class="panel">
         <h2>Silinme süreleri</h2>
@@ -46,6 +71,32 @@ export function Settings({ c, s, go, lock }: Props & { lock: () => void }) {
         <label>Yeni mesajlarım<Days label="Yeni mesajlarım" value={s.privacy.dmDays} onChange={(d) => save({ dmDays: d })} /></label>
         <p class="meta">Bunlar başlangıç ayarıdır. Her paylaşımda ve sohbette ayrıca seçebilirsin.</p>
       </section>
+      <section class="panel">
+        <h2>Engellediklerin</h2>
+        {blocked.map(([id, b]) => (
+          <div class="person" key={id}>
+            <Avatar id={id} name={b.name} size={32} />
+            <strong class="grow">{b.name}</strong>
+            <button type="button" disabled={t.busy} onClick={() => t.run(() => c.mutate((st) => S.unblock(st, id)))}>Engeli kaldır</button>
+          </div>
+        ))}
+        <p class="meta">{blocked.length ? "Engeli kaldırınca yeniden arkadaş olmazsınız; birinizin istek göndermesi gerekir." : "Kimseyi engellemedin. Bir kişinin sayfasından ya da paylaşımından engelleyebilirsin."}</p>
+      </section>
+    </>
+  );
+}
+
+/* ---------- Giriş ve kilit ---------- */
+
+const LOCK_TIMES = [[1, "1 dakika sonra"], [5, "5 dakika sonra"], [10, "10 dakika sonra"], [60, "1 saat sonra"]] as const;
+const waysBack = (s: S.State) => [s.me.phone && "telefonun ve parolan", s.locker.seed && "cüzdan kelimelerin"].filter(Boolean).join(" ya da ") || "kurtarma kelimelerin";
+
+function SecurityPage({ c, s, go, lock, onBack }: Sub) {
+  const [ask, setAsk] = useState<"device" | "phone" | "password" | "panic" | "wallet" | "nophone" | "nowallet">();
+  const close = () => setAsk(undefined);
+  return (
+    <>
+      <Page title="Giriş ve kilit" onBack={onBack} />
       <section class="panel">
         <h2>Giriş yöntemleri</h2>
         <div class="person">
@@ -59,60 +110,54 @@ export function Settings({ c, s, go, lock }: Props & { lock: () => void }) {
           {s.locker.seed && s.me.phone && <button type="button" class="quiet" onClick={() => setAsk("nowallet")}>Kaldır</button>}
         </div>
         {!(s.me.phone && s.locker.seed) && <p class="meta">İkisini de bağlarsan birini kaybettiğinde diğeriyle girebilirsin.</p>}
-        <div class="row"><button type="button" onClick={() => setAsk("password")}>Parolayı değiştir</button></div>
+      </section>
+      <section class="panel">
+        <h2>Kilit</h2>
+        <div class="person">
+          <span class="grow"><strong>Parola</strong><small>Bu cihazın kilidini açar.</small></span>
+          <button type="button" onClick={() => setAsk("password")}>Değiştir</button>
+        </div>
+        <div class="person">
+          <span class="grow"><strong>Panik parolası</strong><small>Zorla açtırırlarsa hesabın yerine boş bir hesap açar.</small></span>
+          <button type="button" onClick={() => setAsk("panic")}>Ayarla</button>
+        </div>
+        <label>
+          Dokunmazsam kilitlensin
+          <select value={String(s.privacy.lockMinutes)} onChange={(e) => void c.setPrivacy({ lockMinutes: Number(e.currentTarget.value) }).catch(() => {})}>
+            {LOCK_TIMES.map(([v, l]) => <option key={v} value={String(v)}>{l}</option>)}
+          </select>
+        </label>
       </section>
       <section class="panel">
         <h2>Bu cihaz</h2>
-        <label>
-          Dokunmazsam kilitlensin
-          <select value={String(s.privacy.lockMinutes)} onChange={(e) => save({ lockMinutes: Number(e.currentTarget.value) })}>
-            {[[1, "1 dakika sonra"], [5, "5 dakika sonra"], [10, "10 dakika sonra"], [60, "1 saat sonra"]].map(([v, l]) => <option key={v} value={String(v)}>{l}</option>)}
-          </select>
-        </label>
-        <div class="row">
-          <button type="button" onClick={lock}>Şimdi kilitle</button>
-          <button type="button" onClick={() => setAsk("device")}>Hesabı bu cihazdan kaldır</button>
-        </div>
+        <p>Cihazı satacaksan ya da başkasına vereceksen hesabını kaldır. Hesabın silinmez.</p>
+        <div class="row"><button type="button" onClick={() => setAsk("device")}>Hesabı bu cihazdan kaldır</button></div>
       </section>
-      <section class="panel">
-        <h2>Hesabı sil</h2>
-        <p>Sunucudaki kasan ve bekleyen mesajların silinir, arkadaşlarının uygulamasından da çıkarılırsın.</p>
-        <div class="row"><button type="button" class="danger" onClick={() => setAsk("account")}>Hesabımı sil</button></div>
-      </section>
-      {ask === "password" && <PasswordDialog c={c} onClose={() => setAsk(undefined)} />}
-      {ask === "phone" && <PhoneDialog c={c} onClose={() => setAsk(undefined)} />}
-      {ask === "wallet" && <LinkWallet c={c} onClose={() => setAsk(undefined)} />}
+      {ask === "password" && <PasswordDialog c={c} onClose={close} />}
+      {ask === "panic" && <PanicDialog s={s} onClose={close} />}
+      {ask === "phone" && <PhoneDialog c={c} onClose={close} />}
+      {ask === "wallet" && <LinkWallet c={c} onClose={close} />}
       {ask === "nophone" && (
-        <Confirm title="Telefon bağlantısı kaldırılsın mı?" action="Kaldır" onClose={() => setAsk(undefined)}
+        <Confirm title="Telefon bağlantısı kaldırılsın mı?" action="Kaldır" onClose={close}
           body="Numaran sunucudan silinir. Bundan sonra yalnızca cüzdanınla girebilirsin." onConfirm={() => c.unlinkPhone()} />
       )}
       {ask === "nowallet" && (
-        <Confirm title="Cüzdan bağlantısı kaldırılsın mı?" action="Kaldır" onClose={() => setAsk(undefined)}
+        <Confirm title="Cüzdan bağlantısı kaldırılsın mı?" action="Kaldır" onClose={close}
           body="Cüzdanın ve paran yerinde kalır. Bundan sonra yalnızca telefonunla girebilirsin." onConfirm={() => c.unlinkWallet()} />
       )}
       {ask === "device" && (
-        <Confirm title="Hesap bu cihazdan kaldırılsın mı?" action="Cihazdan kaldır" onClose={() => setAsk(undefined)}
-          body={`Geri dönmek için ${ways} gerekir.${walletWarning()}`}
-          onConfirm={() => (wipeDevice(), lock())} />
-      )}
-      {ask === "account" && (
-        <Confirm title="Hesabın kalıcı olarak silinsin mi?" action="Kalıcı olarak sil" onClose={() => setAsk(undefined)}
-          body={`Bu işlem geri alınamaz.${walletWarning()}`}
-          onConfirm={async () => {
-            await c.deleteAccount();
-            wipeDevice();
-            lock();
-          }} />
+        <Confirm title="Hesap bu cihazdan kaldırılsın mı?" action="Cihazdan kaldır" onClose={close}
+          body={`Geri dönmek için ${waysBack(s)} gerekir.${walletWarning()}`} onConfirm={() => (wipeDevice(), lock())} />
       )}
     </>
   );
 }
 
-/** Yanlış kişinin açık bırakılmış oturumda hesabı ele geçirmemesi için mevcut parola sorulur. */
-const checkPassword = (pw: string) =>
-  unlockWithPassword(deviceKey(), pw).catch(() => {
-    throw new Error("Mevcut parolan yanlış.");
-  });
+/** Açık bırakılmış oturumu bulan kişi hesabı ele geçirmesin diye mevcut parola sorulur. */
+async function checkPassword(pw: string) {
+  const opened = await openDevice(deviceKey(), pw).catch(() => undefined);
+  if (!opened || opened.decoy) throw new Error("Mevcut parolan yanlış.");
+}
 
 function CurrentPassword({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   return (
@@ -133,8 +178,10 @@ function PasswordDialog({ c, onClose }: { c: Client; onClose: () => void }) {
         e.preventDefault();
         const ok = await t.run(async () => {
           await checkPassword(old);
+          const box = await changeDevice(deviceKey(), c.phrase, pw);
           const relock = await relockWallet(old, pw);
-          saveDevice(await c.changePassword(pw));
+          await c.changePassword(pw);
+          saveDevice(box);
           relock();
         });
         if (ok) onClose();
@@ -144,6 +191,50 @@ function PasswordDialog({ c, onClose }: { c: Client; onClose: () => void }) {
         <ErrorLine text={t.error} />
         <div class="stack">
           <button class="primary" disabled={t.busy}>Parolayı kaydet</button>
+          <button type="button" class="quiet" onClick={onClose}>Vazgeç</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Kurulu olup olmadığı hiçbir yerde yazmaz: ayarlara bakan biri de anlayamamalı. */
+function PanicDialog({ s, onClose }: { s: S.State; onClose: () => void }) {
+  const [old, setOld] = useState("");
+  const [pw, setPw] = useState("");
+  const [saved, setSaved] = useState(false);
+  const t = useTask();
+  const save = (make: () => Promise<string> | string) => t.run(async () => {
+    await checkPassword(old);
+    saveDevice(await make());
+    setSaved(true);
+  });
+  if (saved)
+    return (
+      <Modal title="Kaydedildi" onClose={onClose}>
+        <p>Panik parolasının kurulu olup olmadığı hiçbir ekranda yazmaz, o yüzden unutma.</p>
+        <button type="button" class="primary" onClick={onClose}>Tamam</button>
+      </Modal>
+    );
+  return (
+    <Modal title="Panik parolası" onClose={onClose}>
+      <form onSubmit={(e) => {
+        e.preventDefault();
+        void save(() => setPanic(deviceKey(), pw, s.me.name));
+      }}>
+        <p>Perde'yi zorla açtırırlarsa bu parolayı yaz. Karşındaki, adınla açılmış boş bir hesap görür. Gerçek hesabın o an bu cihazdan kaldırılır ama silinmez: sonra {waysBack(s)} ile geri dönersin.</p>
+        {hasWallet() && (
+          <label class="setting">
+            <input type="checkbox" required />
+            <span>Cüzdan kelimelerimi sakladım<small>Cüzdan da bu cihazdan silinir. Kelimelerin yoksa içindeki para kaybolur.</small></span>
+          </label>
+        )}
+        <CurrentPassword value={old} onChange={setOld} />
+        <PasswordField label="Panik parolası" hint="Asıl parolandan farklı olmalı." value={pw} onChange={setPw} />
+        <ErrorLine text={t.error} />
+        <div class="stack">
+          <button class="primary" disabled={t.busy}>Panik parolasını kaydet</button>
+          <button type="button" disabled={t.busy || !old} onClick={() => save(() => clearPanic(deviceKey()))}>Varsa kaldır</button>
           <button type="button" class="quiet" onClick={onClose}>Vazgeç</button>
         </div>
       </form>
@@ -198,3 +289,48 @@ function LinkWallet({ c, onClose }: { c: Client; onClose: () => void }) {
   );
 }
 
+/* ---------- Hesap ---------- */
+
+function AccountPage({ c, s, lock, onBack }: Sub) {
+  const [name, setName] = useState(s.me.name);
+  const [ask, setAsk] = useState(false);
+  const t = useTask();
+  const download = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(exportData(s, c.keys.id), null, 2)], { type: "application/json" }));
+    Object.assign(document.createElement("a"), { href: url, download: "perde-verilerim.json" }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+  return (
+    <>
+      <Page title="Hesap" onBack={onBack} />
+      <form class="panel" onSubmit={(e) => {
+        e.preventDefault();
+        void t.run(() => c.mutate((st) => S.rename(st, name)));
+      }}>
+        <label>Adın<input required maxLength={S.MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} /></label>
+        <ErrorLine text={t.error} />
+        <div class="row"><button class="primary" disabled={t.busy || !name.trim() || name.trim() === s.me.name}>Adı kaydet</button></div>
+      </form>
+      <section class="panel">
+        <h2>Verilerini indir</h2>
+        <p>Paylaşımların, gönderdiğin mesajlar, arkadaş ve grup listen tek dosyada. Başkalarının yazdıkları ve fotoğraflar dosyaya girmez.</p>
+        <p class="meta">Dosya şifresizdir. Ortak kullanılan bir cihaza indirme.</p>
+        <div class="row"><button type="button" onClick={download}>Dosyayı indir</button></div>
+      </section>
+      <section class="panel">
+        <h2>Hesabı sil</h2>
+        <p>Sunucudaki kasan ve bekleyen mesajların silinir, arkadaşlarının uygulamasından da çıkarılırsın.</p>
+        <div class="row"><button type="button" class="danger" onClick={() => setAsk(true)}>Hesabımı sil</button></div>
+      </section>
+      {ask && (
+        <Confirm title="Hesabın kalıcı olarak silinsin mi?" action="Kalıcı olarak sil" onClose={() => setAsk(false)}
+          body={`Bu işlem geri alınamaz.${walletWarning()}`}
+          onConfirm={async () => {
+            await c.deleteAccount();
+            wipeDevice();
+            lock();
+          }} />
+      )}
+    </>
+  );
+}

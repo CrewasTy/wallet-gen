@@ -1,10 +1,11 @@
 // Giriş kapısı: hesap açma, kurtarma ve kilit ekranı.
 import { useState } from "preact/hooks";
 import { Client, type Ticket } from "../client";
-import { createPhrase, isPhrase, lockWithPassword, normalizePhrase, unlockWithPassword } from "../crypto";
+import { createPhrase, deviceBox, isPhrase, lockWithPassword, normalizePhrase, openDevice, unlockWithPassword } from "../crypto";
 import { MAX_NAME } from "../state";
 import { hasWallet, removeWallet, storeWallet } from "../wallet";
 import { link } from "./link";
+import { applyTheme, forgetTheme } from "./look";
 import { MakePhrase } from "./words";
 import { Confirm, ErrorLine, PhoneSteps, useTask } from "./ui";
 
@@ -14,6 +15,7 @@ export const hasDeviceKey = () => localStorage.getItem(STORE) !== null;
 export const wipeDevice = () => {
   localStorage.removeItem(STORE);
   removeWallet();
+  forgetTheme();
 };
 export const walletWarning = () =>
   hasWallet() ? " Bu cihazdaki cüzdan da silinir: cüzdan kelimelerini saklamadıysan içindeki para kalıcı olarak kaybolur." : "";
@@ -43,18 +45,20 @@ export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
         )}
         {view === "phone" && <Phone onOpen={onOpen} back={() => setView("welcome")} />}
         {view === "wallet" && <ByWallet onOpen={onOpen} back={() => setView("welcome")} />}
-        {view === "unlock" && <Unlock onOpen={onOpen} forget={() => (wipeDevice(), setView("welcome"))} />}
+        {view === "unlock" && <Unlock onOpen={onOpen} forget={() => (wipeDevice(), applyTheme(), setView("welcome"))} />}
       </main>
     </div>
   );
 }
 
-export function PasswordField({ value, onChange, label = "Parola belirle" }: { value: string; onChange: (v: string) => void; label?: string }) {
+export function PasswordField({ value, onChange, label = "Parola belirle", hint = "Kilidi açar ve yeni cihazda girişte sorulur. Sunucu bu parolayı görmez." }: {
+  value: string; onChange: (v: string) => void; label?: string; hint?: string;
+}) {
   return (
     <label>
       {label}
       <input type="password" autocomplete="new-password" required minLength={MIN_PASSWORD} value={value} onInput={(e) => onChange(e.currentTarget.value)} />
-      <small>En az {MIN_PASSWORD} karakter. Kilidi açar ve yeni cihazda girişte sorulur. Sunucu bu parolayı görmez.</small>
+      <small>En az {MIN_PASSWORD} karakter. {hint}</small>
     </label>
   );
 }
@@ -89,7 +93,7 @@ function ByWallet({ onOpen, back }: { onOpen: (c: Client) => void; back: () => v
           const c = await Client.open(found);
           const box = await lockWithPassword(found, pw);
           await storeWallet(words, pw, c.keys.vault);
-          saveDevice(box);
+          saveDevice(deviceBox(box));
           onOpen(c);
         });
       }}>
@@ -159,7 +163,7 @@ function Login({ backup, onOpen, startOver }: { backup: string; onOpen: (c: Clie
             throw new Error("Parola yanlış.");
           });
           const c = await Client.open(phrase);
-          saveDevice(backup);
+          saveDevice(deviceBox(backup));
           onOpen(c);
         });
       }}
@@ -205,7 +209,7 @@ function Create({ ticket, wallet, onOpen }: { ticket?: Ticket; wallet?: string; 
             await c.linkWallet(wallet);
             await storeWallet(wallet, pw, c.keys.vault);
           }
-          saveDevice(box);
+          saveDevice(deviceBox(box));
           onOpen(c);
         });
       }}
@@ -241,10 +245,12 @@ function Unlock({ onOpen, forget }: { onOpen: (c: Client) => void; forget: () =>
       onSubmit={(e) => {
         e.preventDefault();
         void t.run(async () => {
-          const phrase = await unlockWithPassword(deviceKey(), pw).catch(() => {
-            throw new Error("Parola yanlış.");
-          });
-          onOpen(await Client.open(phrase));
+          const { phrase, decoy } = await openDevice(deviceKey(), pw);
+          if (!decoy) return onOpen(await Client.open(phrase));
+          // Panik parolası: gerçek hesabın bu cihazdaki izi silinir, yerine boş bir hesap açılır.
+          wipeDevice();
+          saveDevice(decoy.box);
+          onOpen(await Client.decoy(phrase, decoy.name));
         });
       }}
     >

@@ -1,13 +1,18 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import type { ComponentChildren } from "preact";
+import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
-import { nameIn } from "../groups";
+import { nameIn, reportPost } from "../groups";
+import { ebruOf } from "../look";
 import * as S from "../state";
 import type { Props } from "./app";
+import { Ebru } from "./ebru";
 import { prepareImage } from "./image";
-import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, ago, colorOf, left, useTask } from "./ui";
+import { DyePicker } from "./look";
+import { DraftView, FileInput, Picture, useDraft } from "./photo";
+import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, Rich, ago, colorOf, left, useTask } from "./ui";
 
 /** Kişinin adı: arkadaşsa bizdeki, değilse gruptaki. */
-const nameOf = (c: Client, s: S.State, id: string, group?: string) =>
+export const nameOf = (c: Client, s: S.State, id: string, group?: string) =>
   id === c.keys.id ? s.me.name : (S.get(s.contacts, id)?.name || (group && nameIn(s, group, id)) || "Eski üye");
 
 export function Feed(p: Props) {
@@ -17,6 +22,7 @@ export function Feed(p: Props) {
       <Page title="Akış" />
       <Composer {...p} />
       {posts.map(([id, post]) => <PostView key={id} {...p} id={id} post={post} />)}
+      {posts.length > 0 && <p class="end"><strong>Hepsini gördün.</strong> Akış burada biter: öneri, reklam ve sonsuz kaydırma yok.</p>}
       {!posts.length && (
         <div class="empty">
           <h2>İlk paylaşım senden gelsin</h2>
@@ -33,9 +39,16 @@ export function Feed(p: Props) {
 
 /** Kısa yazılar karede büyük harflerle durur, uzunlar düz metin olarak okunur. */
 const isShort = (text: string) => text.length <= 180 && text.split("\n").length <= 5;
-const sizeOf = (text: string) => (text.length <= 70 ? "big" : "");
-/** Karenin zemini paylaşanın renginden gelir. */
-const hue = (id: string) => ({ "--who": colorOf(id) });
+/** Yazı karesi. Zemin seçilmemişse paylaşanın renginden gelir. `flat`: düz metin; yazarken kutu değişmesin diye aynı öğede kalır. */
+function Stage({ who, bg, text, flat = false, children }: { who: string; bg?: string; text: string; flat?: boolean; children: ComponentChildren }) {
+  const e = flat ? undefined : ebruOf(bg);
+  return (
+    <div class={flat ? "caption" : `stage ${text.length <= 70 ? "big" : ""}`} style={e ? { color: e.dye.ink, background: e.dye.colors[0] } : { "--who": colorOf(who) }}>
+      {e && <Ebru id={bg!} />}
+      {children}
+    </div>
+  );
+}
 
 /** Süre doldukça karenin üstündeki rayda kapanan perde. Süresi olmayan paylaşımda yoktur. */
 function Curtain({ post }: { post: S.Post }) {
@@ -49,17 +62,16 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
   const [open, setOpen] = useState(false);
   const [days, setDays] = useState(s.privacy.postDays);
   const [to, setTo] = useState(group ? `g:${group}` : "");
-  const [img, setImg] = useState<Awaited<ReturnType<typeof prepareImage>>>();
+  const [bg, setBg] = useState<string>();
+  const [img, setImg] = useDraft();
   const file = useRef<HTMLInputElement>(null);
   const t = useTask();
   const groups = S.live(s.groups).filter(([, g]) => g.status === "owner" || g.status === "member");
   const gid = to.startsWith("g:") ? to.slice(2) : undefined;
   const cid = to.startsWith("c:") ? to.slice(2) : undefined;
   const count = gid ? (S.get(s.groups, gid)?.members.length ?? 1) - 1 : cid ? (S.get(s.circles, cid)?.members.length ?? 0) : S.friends(s).length;
-  const dropImg = () => {
-    if (img) URL.revokeObjectURL(img.url);
-    setImg(undefined);
-  };
+  const short = !img && isShort(text);
+  const reset = () => (setText(""), setOpen(false), setImg(), setBg(undefined));
   const active = open || !!text || !!img;
   const prompt = group ? "Gruba bir şey yaz" : "Ne paylaşmak istersin?";
   const pick = () => file.current?.click();
@@ -74,28 +86,26 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
         e.preventDefault();
         void t.run(async () => {
           const ref = img && (await c.uploadImage(img.bytes, img.w, img.h, days));
-          await c.mutate((st, k) => S.addPost(st, k, { text, circle: cid, group: gid, days, img: ref }));
-          setText("");
-          setOpen(false);
-          dropImg();
+          await c.mutate((st, k) => S.addPost(st, k, { text, circle: cid, group: gid, days, img: ref, bg: short ? bg : undefined }));
+          reset();
         });
       }}
     >
       {active ? (
         <>
           {img && (
-            <figure>
-              <div class="picture"><img src={img.url} alt="Eklenecek görsel" /></div>
-              <figcaption>Konum ve cihaz bilgisi silindi. <button type="button" class="link" onClick={dropImg}>Görseli kaldır</button></figcaption>
-            </figure>
+            <DraftView draft={img} onChange={setImg}>
+              <button type="button" class="quiet" onClick={() => setImg()}>Kaldır</button>
+            </DraftView>
           )}
-          <div class={img || !isShort(text) ? "caption" : `stage ${sizeOf(text)}`} style={hue(c.keys.id)}>
+          <Stage who={c.keys.id} bg={bg} text={text} flat={!short}>
             <textarea
               ref={field} aria-label="Paylaşımın" placeholder={img ? "Bir açıklama ekle" : prompt} rows={1}
               maxLength={S.MAX_POST} value={text} onInput={(e) => setText(e.currentTarget.value)}
             />
-          </div>
+          </Stage>
           <div class="tools">
+            {short && <DyePicker value={bg} onChange={setBg} />}
             <ErrorLine text={t.error} />
             <div class="picks">
               {!group && (
@@ -109,7 +119,7 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
             </div>
             <div class="row">
               <button type="button" class="round" aria-label="Görsel ekle" onClick={pick}><Icon name="image" /></button>
-              <button type="button" class="quiet push" onClick={() => (setText(""), setOpen(false), dropImg())}>Vazgeç</button>
+              <button type="button" class="quiet push" onClick={reset}>Vazgeç</button>
               <button class="primary" disabled={t.busy || (!text.trim() && !img)}>{count > 0 ? "Paylaş" : "Kendine kaydet"}</button>
             </div>
           </div>
@@ -121,18 +131,7 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
           <button type="button" class="round" aria-label="Görsel ekle" onClick={pick}><Icon name="image" /></button>
         </div>
       )}
-      <input
-        ref={file} type="file" accept="image/*" hidden
-        onChange={(e) => {
-          const f = e.currentTarget.files?.[0];
-          e.currentTarget.value = "";
-          if (f) void t.run(async () => {
-            const next = await prepareImage(f);
-            dropImg();
-            setImg(next);
-          });
-        }}
-      />
+      <FileInput input={file} onFile={(f) => void t.run(async () => setImg(await prepareImage(f)))} />
       {!active && <ErrorLine text={t.error} />}
     </form>
   );
@@ -163,13 +162,13 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
             {ago(post.ts)}{mine && !post.group && ` · ${post.audience ?? "Tüm arkadaşlar"}`}
           </small>
         </p>
-        <button type="button" class="round" aria-label={mine ? "Paylaşımı yönet" : "Akıştan kaldır"} onClick={() => setAsk(true)}><Icon name="more" /></button>
+        <button type="button" class="round" aria-label={mine ? "Paylaşımı yönet" : "Paylaşım seçenekleri"} onClick={() => setAsk(true)}><Icon name="more" /></button>
       </header>
       <div class="frame">
         <Curtain post={post} />
         {post.img ? <Picture c={c} img={post.img} name={name} />
-          : isShort(post.text) ? <div class={`stage ${sizeOf(post.text)}`} style={hue(post.from)}><p class="text">{post.text}</p></div>
-          : <p class="text caption">{post.text}</p>}
+          : isShort(post.text) ? <Stage who={post.from} bg={post.bg} text={post.text}><p><Rich text={post.text} /></p></Stage>
+          : <p class="caption"><Rich text={post.text} /></p>}
       </div>
       <div class="post-body">
         <div class="actions">
@@ -179,18 +178,12 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
           {(!mine || post.group || replies.length > 0) && <button type="button" aria-expanded={talk} aria-label="Yanıtlar" onClick={() => setTalk(!talk)}><Icon name="chat" />{replies.length > 0 && replies.length}</button>}
           <small class="push">{left(post.exp)}</small>
         </div>
-        {post.img && post.text && <p class="text">{post.text}</p>}
+        {post.img && post.text && <p><Rich text={post.text} /></p>}
         {talk && post.group && <GroupThread c={c} s={s} id={id} group={post.group} list={replies} />}
         {talk && [...threads].map(([peer, list]) => <Thread key={peer} c={c} s={s} id={id} peer={peer} list={list} mine={mine} />)}
       </div>
       {ask && mine && <ManagePost c={c} id={id} post={post} onClose={() => setAsk(false)} />}
-      {ask && !mine && (
-        <Confirm
-          title="Paylaşım akışından kalksın mı?" action="Kaldır" onClose={() => setAsk(false)}
-          body={`Yalnızca senden kalkar, ${name} bunu öğrenmez.`}
-          onConfirm={() => c.mutate((st, k) => S.deletePost(st, k, id, false))}
-        />
-      )}
+      {ask && !mine && <OthersPost c={c} s={s} id={id} post={post} name={name} onClose={() => setAsk(false)} />}
     </article>
   );
 }
@@ -200,7 +193,7 @@ function GroupThread({ c, s, id, group, list }: { c: Client; s: S.State; id: str
   const t = useTask();
   return (
     <section class="thread" aria-label="Yanıtlar">
-      {list.map(([rid, r]) => <p key={rid}><strong>{nameOf(c, s, r.peer, group)}</strong> <span class="text">{r.text}</span></p>)}
+      {list.map(([rid, r]) => <p key={rid}><strong>{nameOf(c, s, r.peer, group)}</strong> <Rich text={r.text} /></p>)}
       <form
         class="inline"
         onSubmit={(e) => {
@@ -218,6 +211,53 @@ function GroupThread({ c, s, id, group, list }: { c: Client; s: S.State; id: str
     </section>
   );
 }
+
+/** Başkasının paylaşımı: kaldırma, gruptaysa bildirme, engelleme. */
+function OthersPost({ c, s, id, post, name, onClose }: { c: Client; s: S.State; id: string; post: S.Post; name: string; onClose: () => void }) {
+  const [step, setStep] = useState<"menu" | "report" | "block">("menu");
+  const [why, setWhy] = useState("");
+  const t = useTask();
+  const run = async (fn: () => unknown) => (await t.run(fn)) && onClose();
+  const role = post.group && S.get(s.groups, post.group)?.status;
+  if (step === "block") return <Block c={c} id={post.from} name={name} onClose={onClose} />;
+  if (step === "report")
+    return (
+      <Modal title="Paylaşımı bildir" onClose={onClose}>
+        <form onSubmit={(e) => {
+          e.preventDefault();
+          void run(() => c.mutate((st, k) => (reportPost(st, id, why), S.deletePost(st, k, id, false))));
+        }}>
+          <p>Bildirimin yalnızca grubun sahibine gider. Paylaşım senin akışından da kalkar.</p>
+          <label>Ne oldu<textarea rows={2} required maxLength={300} value={why} onInput={(e) => setWhy(e.currentTarget.value)} /></label>
+          <ErrorLine text={t.error} />
+          <div class="stack">
+            <button class="primary" disabled={t.busy}>Bildir</button>
+            <button type="button" class="quiet" onClick={onClose}>Vazgeç</button>
+          </div>
+        </form>
+      </Modal>
+    );
+  return (
+    <Modal title={`${name} paylaştı`} onClose={onClose}>
+      <ErrorLine text={t.error} />
+      <div class="stack">
+        <button type="button" disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => S.deletePost(st, k, id, false)))}>Akışımdan kaldır</button>
+        {role === "owner" && <button type="button" disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => S.deletePost(st, k, id, true)))}>Gruptan kaldır</button>}
+        {role === "member" && <button type="button" onClick={() => setStep("report")}>Grubun sahibine bildir</button>}
+        <button type="button" class="danger" onClick={() => setStep("block")}>{name} kişisini engelle</button>
+        <button type="button" class="quiet" onClick={onClose}>Vazgeç</button>
+      </div>
+    </Modal>
+  );
+}
+
+export const Block = ({ c, id, name, onClose }: { c: Client; id: string; name: string; onClose: () => void }) => (
+  <Confirm
+    title={`${name} engellensin mi?`} action="Engelle" onClose={onClose}
+    body="Birbirinizin paylaşım ve mesajlarını göremezsiniz, sana yeniden istek gönderemez. Kurduğu gruplardan ayrılırsın, senin gruplarından çıkar. Engellediğini ona söylemeyiz."
+    onConfirm={() => c.mutate((st, k) => S.block(st, k, id, name))}
+  />
+);
 
 function ManagePost({ c, id, post, onClose }: { c: Client; id: string; post: S.Post; onClose: () => void }) {
   const t = useTask();
@@ -254,7 +294,7 @@ function Thread({ c, s, id, peer, list, mine }: { c: Client; s: S.State; id: str
   const name = S.get(s.contacts, peer)?.name ?? "Bilinmeyen";
   return (
     <section class="thread" aria-label={`${name} ile yanıtlar`}>
-      {list.map(([rid, r]) => <p key={rid}><strong>{r.mine ? "Sen" : name}</strong> <span class="text">{r.text}</span></p>)}
+      {list.map(([rid, r]) => <p key={rid}><strong>{r.mine ? "Sen" : name}</strong> <Rich text={r.text} /></p>)}
       <form
         class="inline"
         onSubmit={(e) => {
@@ -270,35 +310,5 @@ function Thread({ c, s, id, peer, list, mine }: { c: Client; s: S.State; id: str
       </form>
       <ErrorLine text={t.error} />
     </section>
-  );
-}
-
-function Picture({ c, img, name }: { c: Client; img: S.ImageRef; name: string }) {
-  const [url, setUrl] = useState("");
-  const [failed, setFailed] = useState(false);
-  const [whole, setWhole] = useState(false);
-  useEffect(() => {
-    let made = "";
-    let gone = false;
-    c.fetchImage(img).then(
-      (b) => {
-        if (!gone) setUrl((made = URL.createObjectURL(new Blob([b as BlobPart], { type: "image/jpeg" }))));
-      },
-      () => !gone && setFailed(true),
-    );
-    return () => {
-      gone = true;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [img.id]);
-  if (failed) return <p class="caption meta">Görsel açılamadı ya da artık yok.</p>;
-  const cropped = Math.abs(img.w / img.h - 1) > 0.02;
-  return (
-    <button
-      type="button" class="picture" disabled={!cropped} style={{ aspectRatio: whole ? `${img.w} / ${img.h}` : "1" }}
-      aria-label={whole ? "Görseli kareye sığdır" : "Görselin tamamını göster"} onClick={() => setWhole(!whole)}
-    >
-      {url && <img src={url} alt={`${name} tarafından paylaşılan görsel`} />}
-    </button>
   );
 }
