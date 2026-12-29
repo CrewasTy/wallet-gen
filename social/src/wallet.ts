@@ -13,6 +13,7 @@ import {
   unlockWithPassword, utf8,
 } from "./crypto";
 
+import { serverConfig } from "./config";
 import { exact } from "./chains/common";
 export { type Asset, exact, nativeOf, parseAmount, show } from "./chains/common";
 
@@ -146,10 +147,8 @@ export class WalletNet {
 
   /** Bu sunucunun bağlandığı ağlardaki paralar. */
   async assets(): Promise<Asset[]> {
-    const res = await fetch(`${this.origin}/api/nets`, { cache: "no-store", credentials: "omit" });
-    if (!res.ok) throw new Error("Ağ listesi alınamadı.");
-    const ids = (await res.json()) as string[];
-    return ASSETS.filter((a) => ids.includes(a.net.id));
+    const { nets } = await serverConfig(this.origin);
+    return ASSETS.filter((a) => nets.includes(a.net.id));
   }
 
   balance = (a: Asset, view: WalletView) => ADAPTERS[a.net.kind].balance(this.call(a), a, view.addresses[a.net.address]);

@@ -1,6 +1,7 @@
 // "Verilerimi indir": kullanıcının kendi yazdıkları, okunur biçimde. Anahtar ve teslim kodu içermez.
 // Başkalarının yazdıkları eklenmez; onların seçtiği silinme süresi dosyayla aşılmasın.
 import { nameIn } from "./groups";
+import { dealOf, ownJobs } from "./jobs";
 import { type State, friends, get, live } from "./state";
 
 const date = (ts: number) => new Date(ts).toISOString();
@@ -21,6 +22,14 @@ export function exportData(s: State, me: string) {
       tarih: date(p.ts), metin: p.text, fotograf: !!p.img, kimlere: p.audience ?? "Tüm arkadaşlar", silinme: p.exp ? date(p.exp) : null,
     })),
     yanitlar: byTime(live(s.replies).filter(([, r]) => r.mine)).map(([, r]) => ({ tarih: date(r.ts), metin: r.text })),
+    vitrin: ownJobs(s).map(([, j]) => ({ ad: j.title, aciklama: j.text, ucret: j.price })),
+    isler: byTime(live(s.orders)).map(([id, o]) => {
+      const { steps, agreed } = dealOf(s, id);
+      return {
+        ad: o.title, kiminle: o.name, rolum: o.selling ? "yapan" : "isteyen", anlasma: agreed?.[1].terms ?? null,
+        yazdiklarim: steps.filter(([, x]) => x.mine && x.text).map(([, x]) => ({ tarih: date(x.ts), metin: x.text })),
+      };
+    }),
     mesajlar: byTime(live(s.dms).filter(([, d]) => d.mine)).map(([, d]) => ({
       tarih: date(d.ts), kime: who(d.peer), metin: d.text, fotograf: !!d.img, silinme: d.exp ? date(d.exp) : null,
     })),

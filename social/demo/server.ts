@@ -1,5 +1,6 @@
 // Önizleme için sunucunun bellek içi taklidi. Uygulama kodu aynen çalışır, yalnızca `fetch` buraya gelir.
 import type { ServerView } from "../src/client";
+import type { Config } from "../src/config";
 import { b64, newId, sha256, unb64, utf8 } from "../src/crypto";
 import { DEMO_NETS, demoNode } from "./nodes";
 
@@ -115,8 +116,8 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
     case "DELETE /api/locker":
       lockers.delete(mb);
       return ok();
-    case "GET /api/nets":
-      return ok(DEMO_NETS);
+    case "GET /api/config":
+      return ok({ sms: true, nets: DEMO_NETS, cryptoFees: false, operator: "Perde önizlemesi", contact: "" } satisfies Config);
     case "POST /api/net/:id": {
       const { method, params } = JSON.parse(text());
       const result = await demoNode(id, method, params);

@@ -40,20 +40,39 @@ function WallPhoto({ c, look }: { c: Client; look: Look }) {
 
 const dyeOf = (wall?: string) => (ebruOf(wall) ? wall!.split(".")[0]! : "");
 
+/** Ebru, perde ya da fotoğraf seçimi; arka planda ve grup kapağında kullanılır. `plain`: düz seçeneği de olsun. */
+export function WallPicker({ value, plain = false, hasPhoto, busy = false, onPick, onFile }: {
+  value: string; plain?: boolean; hasPhoto: boolean; busy?: boolean; onPick: (wall: string) => void; onFile: (f: File) => void;
+}) {
+  const file = useRef<HTMLInputElement>(null);
+  const dye = dyeOf(value);
+  const tile = (id: string, name: string, on: boolean, pick: () => void, art: preact.ComponentChildren) => (
+    <button type="button" class="tile" key={id} aria-pressed={on} onClick={pick}><span class="art">{art}</span>{name}</button>
+  );
+  return (
+    <>
+      <div class="tiles">
+        {plain && tile("", "Düz", !value, () => onPick(""), null)}
+        {tile("perde", "Perde", value === "perde", () => onPick("perde"), <span class="drape" />)}
+        {Object.entries(DYES).map(([id, d]) => tile(id, d.name, dye === id, () => dye !== id && onPick(newEbru(id)), <Ebru id={dye === id ? value : `${id}.7`} />))}
+        {tile("photo", "Fotoğraf", value === "photo", () => (hasPhoto && value !== "photo" ? onPick("photo") : file.current?.click()), <Icon name="image" />)}
+      </div>
+      <FileInput input={file} onFile={onFile} />
+      {dye && <button type="button" class="wide" onClick={() => onPick(newEbru(dye))}><Icon name="shuffle" />Deseni değiştir</button>}
+      {value === "photo" && <button type="button" class="wide" disabled={busy} onClick={() => file.current?.click()}><Icon name="image" />Başka fotoğraf seç</button>}
+    </>
+  );
+}
+
 export function LookPage({ c, s, onBack }: Props & { onBack: () => void }) {
   const { look } = s;
-  const file = useRef<HTMLInputElement>(null);
   const t = useTask();
   const set = (patch: Partial<Look>) => void c.tweak((st) => S.setLook(st, patch)).catch(() => {});
-  const dye = dyeOf(look.wall);
   const upload = (f: File) => void t.run(async () => {
     const d = await prepareImage(f);
     URL.revokeObjectURL(d.url);
     await c.setWallPhoto(d.bytes, d.w, d.h);
   });
-  const tile = (id: string, name: string, on: boolean, pick: () => void, art: preact.ComponentChildren) => (
-    <button type="button" class="tile" key={id} aria-pressed={on} onClick={pick}><span class="art">{art}</span>{name}</button>
-  );
   return (
     <>
       <Page title="Görünüm" onBack={onBack} />
@@ -64,15 +83,7 @@ export function LookPage({ c, s, onBack }: Props & { onBack: () => void }) {
       </div>
       <section class="panel">
         <h2>Arka plan</h2>
-        <div class="tiles">
-          {tile("", "Düz", !look.wall, () => set({ wall: "" }), null)}
-          {tile("perde", "Perde", look.wall === "perde", () => set({ wall: "perde" }), <span class="drape" />)}
-          {Object.entries(DYES).map(([id, d]) => tile(id, d.name, dye === id, () => dye !== id && set({ wall: newEbru(id) }), <Ebru id={dye === id ? look.wall : `${id}.7`} />))}
-          {tile("photo", "Fotoğraf", look.wall === "photo", () => (look.photo && look.wall !== "photo" ? set({ wall: "photo" }) : file.current?.click()), <Icon name="image" />)}
-        </div>
-        <FileInput input={file} onFile={upload} />
-        {dye && <button type="button" class="wide" onClick={() => set({ wall: newEbru(dye) })}><Icon name="shuffle" />Deseni değiştir</button>}
-        {look.wall === "photo" && <button type="button" class="wide" disabled={t.busy} onClick={() => file.current?.click()}><Icon name="image" />Başka fotoğraf seç</button>}
+        <WallPicker plain value={look.wall} hasPhoto={!!look.photo} busy={t.busy} onPick={(wall) => set({ wall })} onFile={upload} />
         <ErrorLine text={t.error} />
         {look.wall && <Segments legend="Belirginlik" value={look.level} options={[[1, "Hafif"], [2, "Orta"], [3, "Canlı"]]} onChange={(level) => set({ level })} />}
         {look.wall === "photo" && <p class="meta">Fotoğrafın cihazında şifrelenir. Sunucu ne olduğunu göremez, arkadaşların da görmez.</p>}

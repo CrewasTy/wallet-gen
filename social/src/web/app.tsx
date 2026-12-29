@@ -1,24 +1,26 @@
 import { render } from "preact";
 import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
+import { waitingOrders } from "../jobs";
 import * as S from "../state";
 import { WalletNet } from "../wallet";
 import { Chat, Chats } from "./chats";
 import { Feed } from "./feed";
 import { Gate } from "./gate";
-import { GroupPage, Groups, todo } from "./groups-view";
+import { GroupsTab, todo } from "./groups-view";
+import { JobsTab } from "./jobs-view";
 import { link } from "./link";
 import { Wall, applyTheme } from "./look";
 import { People } from "./people";
 import { Settings } from "./settings";
-import { Icon } from "./ui";
+import { Icon, OpenSettings } from "./ui";
 import { WalletView } from "./wallet-view";
 
 const POLL = 4000;
 const PAYMENT_POLL = 15_000;
 const net = new WalletNet();
 
-export type Tab = "feed" | "groups" | "chats" | "people" | "wallet" | "settings";
+export type Tab = "feed" | "groups" | "jobs" | "chats" | "people" | "wallet" | "settings";
 type Place = [Tab, string?];
 export type Go = (...place: Place) => void;
 export interface Props {
@@ -128,6 +130,9 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
   const requests = S.live(s.contacts).filter(([, x]) => x.status === "incoming").length;
   const mail = S.friends(s).reduce((n, [f]) => n + S.unread(s, f), 0);
   const groups = S.live(s.groups).reduce((n, [g, x]) => n + todo(s, g, x), 0);
+  // Arka plan kullanan üye, gruba girince grubun kapağını görür; düz zemin seçen düz kalır.
+  const room = tab === "groups" && s.look.wall ? S.get(s.groups, id?.split(".").pop() ?? "") : undefined;
+  const look = room ? { ...s.look, wall: room.cover, photo: room.photo } : s.look;
   const item = (t: Tab, icon: Parameters<typeof Icon>[0]["name"], label: string, n = 0) => (
     <button type="button" aria-current={tab === t || (t === "chats" && tab === "people") ? "page" : undefined} onClick={() => go(t)}>
       <Icon name={icon} />
@@ -136,12 +141,14 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     </button>
   );
   return (
+    <OpenSettings.Provider value={() => go("settings")}>
     <div class={`shell ${s.look.wall ? "walled" : ""}`}>
-      <Wall c={c} look={s.look} />
+      <Wall key={look.wall} c={c} look={look} />
       <nav aria-label="Bölümler">
         <p class="wordmark">Perde</p>
         {item("feed", "home", "Akış")}
         {item("groups", "group", "Gruplar", groups)}
+        {item("jobs", "work", "İşler", waitingOrders(s))}
         {item("chats", "chat", "Mesajlar", mail + requests)}
         {item("wallet", "wallet", "Cüzdan")}
         {item("settings", "gear", "Ayarlar")}
@@ -149,13 +156,15 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       <main>
         {!online && <p class="note" role="status">Sunucuya ulaşılamıyor. Bağlantı gelince kaldığı yerden devam eder.</p>}
         {tab === "feed" && <Feed {...p} />}
-        {tab === "groups" && (id ? <GroupPage key={id} {...p} id={id} /> : <Groups {...p} />)}
+        {tab === "groups" && <GroupsTab key={id} {...p} id={id} />}
+        {tab === "jobs" && <JobsTab key={id} {...p} id={id} />}
         {tab === "chats" && (id ? <Chat key={id} {...p} peer={id} /> : <Chats {...p} />)}
         {tab === "people" && <People {...p} />}
         {tab === "wallet" && <WalletView c={c} />}
         {tab === "settings" && <Settings key={id} {...p} id={id} lock={lock} />}
       </main>
     </div>
+    </OpenSettings.Provider>
   );
 }
 

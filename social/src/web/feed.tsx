@@ -1,7 +1,7 @@
 import type { ComponentChildren } from "preact";
 import { useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
-import { nameIn, reportPost } from "../groups";
+import { nameIn, pinPost, reportPost } from "../groups";
 import { ebruOf } from "../look";
 import * as S from "../state";
 import type { Props } from "./app";
@@ -16,7 +16,7 @@ export const nameOf = (c: Client, s: S.State, id: string, group?: string) =>
   id === c.keys.id ? s.me.name : (S.get(s.contacts, id)?.name || (group && nameIn(s, group, id)) || "Eski üye");
 
 export function Feed(p: Props) {
-  const posts = S.live(p.s.posts).sort((a, b) => b[1].ts - a[1].ts);
+  const posts = S.live(p.s.posts).filter(([, x]) => !x.group || !S.get(p.s.prefs, x.group)?.quiet).sort((a, b) => b[1].ts - a[1].ts);
   return (
     <>
       <Page title="Akış" />
@@ -66,7 +66,7 @@ export function Composer({ c, s, group }: Props & { group?: string }) {
   const [img, setImg] = useDraft();
   const file = useRef<HTMLInputElement>(null);
   const t = useTask();
-  const groups = S.live(s.groups).filter(([, g]) => g.status === "owner" || g.status === "member");
+  const groups = S.live(s.groups).filter(([, g]) => g.status === "owner" || (g.status === "member" && !g.solo));
   const gid = to.startsWith("g:") ? to.slice(2) : undefined;
   const cid = to.startsWith("c:") ? to.slice(2) : undefined;
   const count = gid ? (S.get(s.groups, gid)?.members.length ?? 1) - 1 : cid ? (S.get(s.circles, cid)?.members.length ?? 0) : S.friends(s).length;
@@ -149,8 +149,12 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
   if (!mine && !post.group) threads.set(post.from, []);
   if (!post.group) for (const r of replies) threads.set(r[1].peer, [...(threads.get(r[1].peer) ?? []), r]);
   const canLike = !mine || !!post.group;
+  const g = post.group ? S.get(s.groups, post.group) : undefined;
+  const pinned = g?.pin === id;
+  // Üyeler yalnızca sahibine yanıt verir; onlara sayı gösterilmez, çünkü başkalarını görmezler.
+  const quiet = g?.solo === true && g.status !== "owner";
   // Arkadaş paylaşımında beğeni sayısını yalnızca paylaşan görür.
-  const likes = mine || post.group ? likers.length : 0;
+  const likes = mine || (post.group && !quiet) ? likers.length : 0;
   return (
     <article class="card post">
       <header>
@@ -159,6 +163,7 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
           <strong>{name}</strong>
           <small>
             {post.group && !inGroup && <><button type="button" class="link" onClick={() => go("groups", post.group)}>{S.get(s.groups, post.group)?.name}</button> · </>}
+            {inGroup && pinned && <span class="pinned"><Icon name="pin" />Sabit · </span>}
             {ago(post.ts)}{mine && !post.group && ` · ${post.audience ?? "Tüm arkadaşlar"}`}
           </small>
         </p>
@@ -179,16 +184,16 @@ export function PostView({ c, s, go, id, post, inGroup = false }: Props & { id: 
           <small class="push">{left(post.exp)}</small>
         </div>
         {post.img && post.text && <p><Rich text={post.text} /></p>}
-        {talk && post.group && <GroupThread c={c} s={s} id={id} group={post.group} list={replies} />}
+        {talk && post.group && <GroupThread c={c} s={s} id={id} group={post.group} list={replies} hint={quiet ? `Yalnızca ${name} görür` : "Tüm grup görür"} />}
         {talk && [...threads].map(([peer, list]) => <Thread key={peer} c={c} s={s} id={id} peer={peer} list={list} mine={mine} />)}
       </div>
-      {ask && mine && <ManagePost c={c} id={id} post={post} onClose={() => setAsk(false)} />}
+      {ask && mine && <ManagePost c={c} id={id} post={post} pin={g?.status === "owner" ? !pinned : undefined} onClose={() => setAsk(false)} />}
       {ask && !mine && <OthersPost c={c} s={s} id={id} post={post} name={name} onClose={() => setAsk(false)} />}
     </article>
   );
 }
 
-function GroupThread({ c, s, id, group, list }: { c: Client; s: S.State; id: string; group: string; list: [string, S.Reply][] }) {
+function GroupThread({ c, s, id, group, list, hint }: { c: Client; s: S.State; id: string; group: string; list: [string, S.Reply][]; hint: string }) {
   const [text, setText] = useState("");
   const t = useTask();
   return (
@@ -204,7 +209,7 @@ function GroupThread({ c, s, id, group, list }: { c: Client; s: S.State; id: str
           });
         }}
       >
-        <input aria-label="Yanıtın" placeholder="Tüm grup görür" maxLength={S.MAX_POST} value={text} onInput={(e) => setText(e.currentTarget.value)} />
+        <input aria-label="Yanıtın" placeholder={hint} maxLength={S.MAX_POST} value={text} onInput={(e) => setText(e.currentTarget.value)} />
         <button disabled={t.busy || !text.trim()}>Yanıtla</button>
       </form>
       <ErrorLine text={t.error} />
@@ -259,7 +264,8 @@ export const Block = ({ c, id, name, onClose }: { c: Client; id: string; name: s
   />
 );
 
-function ManagePost({ c, id, post, onClose }: { c: Client; id: string; post: S.Post; onClose: () => void }) {
+/** `pin`: grubun sahibi için, basınca sabitlensin mi kalksın mı. */
+function ManagePost({ c, id, post, pin, onClose }: { c: Client; id: string; post: S.Post; pin?: boolean; onClose: () => void }) {
   const t = useTask();
   const run = async (fn: () => unknown) => (await t.run(fn)) && onClose();
   const remove = (everyone: boolean) =>
@@ -277,6 +283,7 @@ function ManagePost({ c, id, post, onClose }: { c: Client; id: string; post: S.P
         })} />
         <small>Yeni süre şimdi başlar ve gören herkes için geçerli olur.</small>
       </label>
+      {pin !== undefined && <button type="button" disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => pinPost(st, k, id, pin)))}><Icon name="pin" />{pin ? "Grubun başına sabitle" : "Sabitlemeyi kaldır"}</button>}
       <p>Silersen, daha önce ekran görüntüsü alan olduysa onu geri alamayız.</p>
       <ErrorLine text={t.error} />
       <div class="stack">

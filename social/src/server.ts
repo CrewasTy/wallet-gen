@@ -2,6 +2,7 @@
 // Telefon numarasının kendisi değil, sunucu anahtarıyla alınmış özeti saklanır.
 import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { Database } from "bun:sqlite";
+import type { Config } from "./config";
 import { netsFromEnv, nodeRequest } from "./nodes";
 import { BOX_KEY, authMessage, b64, fromUtf8, isCard, lock, newId, normalizePhone, random, sha256, unb64, unlock, utf8, verifyDetached } from "./crypto";
 
@@ -57,8 +58,12 @@ export interface ServerOptions {
   web?: boolean;
   /** Ağ -> düğüm adresi (bkz. nodes.ts). İstekler buradan geçer; düğüm kullanıcının IP'sini görmez. */
   nets?: Record<string, string>;
-  /** Verilmezse kod istekleri "SMS ayarlı değil" hatası döner. */
+  /** Verilmezse telefonla giriş kapalıdır. */
   sendSms?: SendSms;
+  /** Gerçek kripto parayla grup ücreti. Bazı ülkelerde yasak olduğu için kapalı gelir. */
+  cryptoFees?: boolean;
+  operator?: string;
+  contact?: string;
   /** Telefon özetlerinin anahtarı. Verilmezse üretilip veritabanında saklanır. */
   pepper?: string;
 }
@@ -243,8 +248,10 @@ export async function startServer(o: ServerOptions = {}) {
       }
 
       /* --- Cüzdan ağı --- */
-      case "GET /api/nets":
-        return Response.json(Object.keys(o.nets ?? {}));
+      case "GET /api/config":
+        return Response.json({
+          sms: !!o.sendSms, nets: Object.keys(o.nets ?? {}), cryptoFees: o.cryptoFees === true, operator: o.operator ?? "", contact: o.contact ?? "",
+        } satisfies Config);
       case "POST /api/net/:id": {
         const url = Object.hasOwn(o.nets ?? {}, id) ? o.nets![id] : undefined;
         if (!url) throw new HttpError(404, "Bu ağ sunucuda açık değil.");
@@ -513,6 +520,9 @@ if (import.meta.main) {
     sendSms,
     pepper: process.env.PHONE_PEPPER,
     nets: netsFromEnv(process.env),
+    cryptoFees: process.env.CRYPTO_FEES === "1",
+    operator: process.env.OPERATOR_NAME,
+    contact: process.env.OPERATOR_CONTACT,
     trustProxy: process.env.TRUST_PROXY === "1",
   });
   console.log(`Perde çalışıyor: ${s.url}`);

@@ -1,7 +1,8 @@
 // Hesabın tüm durumu: cihazda bellekte, sunucuda yalnızca şifreli kasa olarak durur.
 // Her kayıt "son yazan kazanır" ile birleşir; böylece aynı hesap birden çok cihazda çalışır.
-import { type Group, type Join, applyGroup, cutTies, memberOf, peersOf } from "./groups";
-import { type Card, type Keys, type Message, b64, boxPrint, isCard, isToken, newId, random } from "./crypto";
+import { type Group, type Join, type Pref, applyGroup, cutTies, memberOf, peersOf } from "./groups";
+import { type Job, type Order, type Step, applyJob, canSee, endOrders } from "./jobs";
+import { type Card, type Keys, type Message, b64, bare, boxPrint, isCard, isToken, newId, random } from "./crypto";
 import { DEFAULT_LOOK, type Look, ebruOf } from "./look";
 import { cleanLinks, hasSecretWords, plainName } from "./text";
 
@@ -152,11 +153,15 @@ export interface State {
   blocked: Record<string, { u: number; del?: true; name: string }>;
   /** Sahibi olduğumuz gruplarda bildirilen paylaşımlar; anahtar `paylaşım.bildiren`. */
   reports: Record<string, Report>;
+  prefs: Record<string, Pref>;
+  jobs: Record<string, Job>;
+  orders: Record<string, Order>;
+  steps: Record<string, Step>;
 }
 
 const SINGLES = ["me", "privacy", "locker", "token", "look"] as const;
 const MAPS = [
-  "contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "blocked", "reports", "outbox",
+  "contacts", "circles", "posts", "replies", "reacts", "dms", "reads", "ttl", "seen", "readBy", "groups", "joins", "peers", "paid", "blocked", "reports", "prefs", "jobs", "orders", "steps", "outbox",
 ] as const;
 
 export const newState = (name: string, phone = "", now = Date.now()): State => ({
@@ -165,7 +170,7 @@ export const newState = (name: string, phone = "", now = Date.now()): State => (
   privacy: { ...DEFAULT_PRIVACY },
   token: { u: now, v: b64(random(16)) },
   contacts: {}, circles: {}, posts: {}, replies: {}, reacts: {}, dms: {}, reads: {}, ttl: {}, seen: {}, readBy: {}, outbox: {}, groups: {}, joins: {}, peers: {}, paid: {},
-  blocked: {}, reports: {},
+  blocked: {}, reports: {}, prefs: {}, jobs: {}, orders: {}, steps: {},
   locker: { u: now, seed: "" },
   look: { ...DEFAULT_LOOK },
 });
@@ -220,6 +225,8 @@ export function prune(s: State, now = Date.now()): boolean {
   for (const [id, d] of live(s.dms)) if (expired(d.exp, now)) kill(s.dms, id);
   for (const m of ["replies", "reacts", "reports"] as const)
     for (const [id, r] of live<Reply | React | Report>(s[m])) if (!get(s.posts, r.post)) kill(s[m], id);
+  for (const [id, j] of live(s.jobs)) if (!j.sent && !canSee(s, j)) kill(s.jobs, id);
+  for (const [id, x] of live(s.steps)) if (!get(s.orders, x.order)) kill(s.steps, id);
   for (const [id, o] of live(s.outbox)) if (o.u < now - OUTBOX_DAYS * DAY) kill(s.outbox, id);
   for (const m of MAPS)
     for (const [id, r] of Object.entries(s[m]))
@@ -240,6 +247,7 @@ export function serialize(s: State, max = MAX_STATE): string {
     const old = [
       ...live(s.posts).filter(([, p]) => !p.to).map(([id, p]) => ({ map: s.posts as Record<string, any>, id, ts: p.ts })),
       ...live(s.dms).filter(([, d]) => !d.mine).map(([id, d]) => ({ map: s.dms as Record<string, any>, id, ts: d.ts })),
+      ...live(s.steps).filter(([, x]) => !x.mine && x.t === "say").map(([id, x]) => ({ map: s.steps as Record<string, any>, id, ts: x.ts })),
     ].sort((a, b) => a.ts - b.ts);
     if (!old.length) throw new Error("Hesap alanın doldu. Yer açmak için eski paylaşımlarını sil.");
     for (const o of old.slice(0, Math.ceil(old.length / 5))) tomb(o.map, o.id, now);
@@ -256,12 +264,11 @@ export const tick = () => (lastTs = Math.max(Date.now(), lastTs + 1));
 
 export function queue(s: State, card: Card, t: string, b: unknown, id = newId()): string {
   const ts = tick();
-  const { sign, box, mb, token } = card;
-  s.outbox[newId()] = { u: ts, card: { sign, box, mb, token }, msg: { id, t, ts, b } };
+  s.outbox[newId()] = { u: ts, card: bare(card), msg: { id, t, ts, b } };
   return id;
 }
 
-/** Kişinin bilinen en yeni teslim bilgisi: arkadaş ya da ortak grup üyesi. */
+/** Kişinin bilinen en yeni teslim bilgisi: arkadaş, ortak grup üyesi ya da birlikte iş yaptığımız biri. */
 export function cardOf(s: State, id: string): Card | undefined {
   const c = get(s.contacts, id);
   if (c) return c;
@@ -280,7 +287,7 @@ const sharedPhone = (v: unknown) => (typeof v === "string" && /^\+[1-9]\d{7,14}$
 export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 
 /** Gönderilecek metin: bağlantılardaki izleme kodları atılır, cüzdan ve kurtarma kelimeleri durdurulur. */
-function compose(raw: string, max: number): string {
+export function compose(raw: string, max: number): string {
   const text = clean(cleanLinks(raw), max);
   if (hasSecretWords(text))
     throw new Error("Bu metin cüzdan ya da kurtarma kelimelerine benziyor, bu yüzden göndermedik. Bu kelimeleri senden isteyen herkes dolandırıcıdır.");
@@ -317,10 +324,15 @@ export const rotateToken = (s: State) => rotate(s);
 function rotate(s: State, except?: string) {
   s.token = { u: tick(), v: b64(random(16)) };
   for (const [, c] of live(s.contacts)) if (c.status !== "incoming") queue(s, c, "token", { token: s.token.v });
-  for (const id of peersOf(s).keys()) if (id !== except && !get(s.contacts, id)) queue(s, cardOf(s, id)!, "token", { token: s.token.v });
+  // Çıkarılan kişiyle iş sürüyorsa o iş için ulaşabilsin.
+  const busy = live(s.orders).some(([, o]) => o.peer === except);
+  for (const id of peersOf(s).keys()) if ((id !== except || busy) && !get(s.contacts, id)) queue(s, cardOf(s, id)!, "token", { token: s.token.v });
 }
 
 function forget(s: State, id: string, now: number) {
+  // Ortak grup ya da süren iş varsa arkadaşlık bitse de ona ulaşabilelim.
+  const c = get(s.contacts, id);
+  if (c && c.tokenTs > (s.peers[id]?.u ?? 0) && peersOf(s).has(id)) s.peers[id] = { u: c.tokenTs, token: c.token };
   tomb(s.contacts, id, now, { epoch: s.contacts[id]?.epoch ?? 0 });
   for (const [cid, c] of live(s.circles))
     if (c.members.includes(id)) s.circles[cid] = { ...c, u: now, members: c.members.filter((m) => m !== id) };
@@ -351,6 +363,7 @@ export function removeContact(s: State, id: string) {
 export function block(s: State, k: Keys, id: string, name: string) {
   if (id === k.id) return;
   removeContact(s, id);
+  endOrders(s, k, id);
   cutTies(s, k, id);
   s.blocked[id] = { u: tick(), name };
 }
@@ -366,6 +379,7 @@ export function addPost(s: State, k: Keys, o: { text: string; circle?: string; g
   if (o.circle && !circle) throw new Error("Seçtiğin çember artık yok.");
   const group = o.group ? memberOf(s, o.group, k.id) : undefined;
   if (o.group && !group) throw new Error("Bu grubun üyesi değilsin.");
+  if (group?.solo && group.status !== "owner") throw new Error("Bu grupta yalnızca sahibi paylaşır.");
   const to = group
     ? group.members.filter((m) => m.sign !== k.id && !get(s.blocked, m.sign)).map((m) => m.sign)
     : friends(s).filter(([id]) => !circle || circle.members.includes(id)).map(([id]) => id);
@@ -508,6 +522,12 @@ export function markRead(s: State, peer: string) {
   const c = get(s.contacts, peer);
   if (last && c?.status === "active" && s.privacy.readReceipts) queue(s, c, "read", { id: last[0] });
 }
+/** Grubu son açtığımızdan beri gelen paylaşımlar. */
+export const freshIn = (s: State, k: Keys, group: string) =>
+  live(s.posts).filter(([, p]) => p.group === group && p.from !== k.id && p.u > (s.reads[group]?.u ?? 0)).length;
+/** Grup ya da iş sayfası açıldı. Kimseye bildirilmez. */
+export const markSeen = (s: State, id: string) => void (s.reads[id] = { u: tick() });
+export const setPref = (s: State, group: string, patch: Partial<Pref>) => void (s.prefs[group] = { ...get(s.prefs, group), ...patch, u: tick() });
 export const setVerified = (s: State, id: string, verified: boolean) => {
   const c = get(s.contacts, id);
   if (c) s.contacts[id] = { ...c, u: tick(), verified };
@@ -533,11 +553,10 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     if (!isCard(b.card) || b.card.sign !== from || (old && old.epoch >= m.ts)) return;
     // İptal edilmiş bir davetle gelen istekler görünmez.
     if (!c && (b.inv !== s.token.v || !s.privacy.requests)) return;
-    const { sign, box, mb, token } = b.card as Card;
-    if (c && c.box !== box) return;
+    if (c && c.box !== b.card.box) return;
     s.contacts[from] = {
       u: Math.max(now, (old?.u ?? 0) + 1),
-      sign, box, mb, token,
+      ...bare(b.card),
       name: clean(b.name, MAX_NAME) || "İsimsiz",
       status: c && c.status !== "incoming" ? "active" : "incoming",
       reqId: m.id, epoch: m.ts, tokenTs: m.ts, nameTs: m.ts,
@@ -549,8 +568,7 @@ export function apply(s: State, k: Keys, m: Message, now = Date.now()): void {
     return;
   }
 
-  if (applyGroup(s, k, m, now)) return;
-  if (!c) return;
+  if (applyGroup(s, k, m, now) || applyJob(s, k, m, now) || !c) return;
   const put = (patch: Partial<Contact>) => void (s.contacts[from] = { ...c, ...patch, u: Math.max(now, c.u + 1) });
 
   if (m.t === "accept") {

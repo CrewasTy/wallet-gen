@@ -2,7 +2,9 @@
 import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
+import { ebruOf } from "../look";
 import type { ImageRef } from "../state";
+import { Ebru } from "./ebru";
 import { type Draft, type Veil, prepareImage } from "./image";
 import { ErrorLine, Icon, Modal, useTask } from "./ui";
 
@@ -110,7 +112,22 @@ function VeilEditor({ draft, onDone, onClose }: { draft: Draft; onDone: (d: Draf
 
 const toUrl = (b: Uint8Array) => URL.createObjectURL(new Blob([b as BlobPart], { type: "image/jpeg" }));
 
-/** Şifreli görseli indirip açar; bileşen kapanınca bellekten bırakır. */
+/** Açılmış görseller, sayfa değişince yeniden inmesin diye kilitlenene kadar bellekte durur. */
+const KEEP = 60;
+const kept = new WeakMap<Client, Map<string, Promise<Uint8Array>>>();
+function load(c: Client, img: ImageRef) {
+  if (!kept.has(c)) kept.set(c, new Map());
+  const all = kept.get(c)!;
+  const bytes = all.get(img.id) ?? c.fetchImage(img);
+  bytes.catch(() => all.delete(img.id));
+  // Son kullanılan sona geçer, en eskisi bırakılır.
+  all.delete(img.id);
+  all.set(img.id, bytes);
+  if (all.size > KEEP) all.delete(all.keys().next().value!);
+  return bytes;
+}
+
+/** Şifreli görseli indirip açar; bileşen kapanınca adresi bırakır. */
 export function useImage(c: Client, img?: ImageRef) {
   const [state, set] = useState<{ url: string; failed: boolean }>({ url: "", failed: false });
   useEffect(() => {
@@ -118,7 +135,7 @@ export function useImage(c: Client, img?: ImageRef) {
     let made = "";
     let gone = false;
     set({ url: "", failed: false });
-    c.fetchImage(img).then(
+    load(c, img).then(
       (b) => gone || set({ url: (made = toUrl(b)), failed: false }),
       () => gone || set({ url: "", failed: true }),
     );
@@ -145,6 +162,18 @@ export function Picture({ c, img, name }: { c: Client; img: ImageRef; name: stri
     >
       {url && <img src={url} alt={`${name} tarafından paylaşılan görsel`} />}
     </button>
+  );
+}
+
+/** Grup kapağı ya da iş görseli: ebru, perde ya da şifreli fotoğraf. Üstündeki yazı her birinde okunur. */
+export function Poster({ c, cover, photo, big = false, children }: { c: Client; cover: string; photo?: ImageRef; big?: boolean; children?: ComponentChildren }) {
+  const e = ebruOf(cover);
+  const { url } = useImage(c, cover === "photo" ? photo : undefined);
+  return (
+    <span class={`poster ${big ? "big" : ""} ${cover === "photo" ? "photo-cover" : ""}`} style={e && { color: e.dye.ink, background: e.dye.colors[0] }}>
+      {e ? <Ebru id={cover} /> : cover === "perde" ? <span class="drape" /> : url && <img src={url} alt="" />}
+      {children}
+    </span>
   );
 }
 

@@ -4,6 +4,7 @@ import {
   openLocker, openSeal, random, seal, sha256, signDetached, unb64, unlock, utf8,
 } from "./crypto";
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
+import { endOrders, ownJobs, spread } from "./jobs";
 import {
   type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, cardOf, friends, live, merge, myCard, newState, prune, queue, serialize, setLocker,
   setLook, setPhone, setPrivacy, upgrade,
@@ -356,9 +357,11 @@ export class Client {
 
   /** Arkadaşlara haber verir, sonra sunucudaki her şeyi siler. */
   async deleteAccount() {
-    for (const [, x] of [...live(this.state.posts), ...live(this.state.dms)]) await this.deleteImage(x.img);
-    await this.deleteImage(this.state.look.photo);
-    await this.mutate((s) => {
+    const s = this.state;
+    const photos = [...live(s.posts), ...live(s.dms), ...live(s.steps), ...ownJobs(s)].map(([, x]) => x.img);
+    for (const img of [...photos, ...live(s.groups).map(([, g]) => g.photo), s.look.photo]) await this.deleteImage(img);
+    await this.mutate((s, k) => {
+      endOrders(s, k);
       leaveAll(s);
       for (const [, c] of friends(s)) queue(s, c, "bye", {});
     });
@@ -401,6 +404,7 @@ export class Client {
       await this.signed("PUT", "/api/phone/card", utf8(JSON.stringify({ card })));
       this.listed = list;
     }
+    if (this.dirty) spread(this.state, this.keys);
     for (let attempt = 0; this.dirty; attempt++) {
       try {
         const body = lock(utf8(serialize(this.state)), this.keys.vault);

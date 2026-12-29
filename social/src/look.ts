@@ -36,4 +36,11 @@ export function ebruOf(v: unknown): { dye: Dye; seed: number } | undefined {
   const m = typeof v === "string" ? /^([a-z]{2,10})\.(\d{1,4})$/.exec(v) : null;
   return m && Object.hasOwn(DYES, m[1]!) ? { dye: DYES[m[1]!]!, seed: Number(m[2]) } : undefined;
 }
+/** Kimlikten türeyen ebru: kapak seçilmemişse de herkeste aynı görünür. */
+export function ebruFor(id: string): string {
+  const n = [...id].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) >>> 0, 7);
+  const dyes = Object.keys(DYES);
+  return `${dyes[n % dyes.length]}.${n % 9973}`;
+}
+export const isCover = (v: unknown): v is string => v === "perde" || v === "photo" || !!ebruOf(v);
 export const newEbru = (dye: string) => `${dye}.${Math.floor(Math.random() * 10_000)}`;

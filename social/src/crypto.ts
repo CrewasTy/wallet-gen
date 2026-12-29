@@ -206,6 +206,9 @@ export interface Card {
   token: string;
 }
 
+/** Yalnızca kart alanları; kişi ya da üye kaydındaki ad ve benzeri dışarıda kalır. */
+export const bare = ({ sign, box, mb, token }: Card): Card => ({ sign, box, mb, token });
+
 export function encodeInvite(c: Card): string {
   const body = concat(new Uint8Array([1]), unb64(c.sign), unb64(c.box), unb64(c.mb), unb64(c.token));
   return b64(concat(body, sha256(body).subarray(0, 4)));

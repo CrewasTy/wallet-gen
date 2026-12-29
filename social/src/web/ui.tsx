@@ -1,5 +1,5 @@
-import type { ComponentChildren } from "preact";
-import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { type ComponentChildren, createContext } from "preact";
+import { useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { encode } from "uqr";
 import { Client, type Ticket } from "../client";
 import { splitLinks } from "../text";
@@ -43,6 +43,14 @@ export function Avatar({ id, name, size = 40 }: { id: string; name: string; size
     </span>
   );
 }
+
+/** Üst üste binen yüzler; kalabalığı sayıyla tamamlar. */
+export const Faces = ({ people, total }: { people: { sign: string; name: string }[]; total: number }) => (
+  <span class="faces" aria-hidden="true">
+    {people.slice(0, 4).map((m) => <Avatar key={m.sign} id={m.sign} name={m.name} size={28} />)}
+    {total > Math.min(4, people.length) && <span class="avatar rest">+{total - Math.min(4, people.length)}</span>}
+  </span>
+);
 
 export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ComponentChildren }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -204,14 +212,27 @@ const ICONS = {
   once: "M12 20.5a8.5 8.5 0 1 1 8.5-8.5M20.5 16v4.5M10.75 9.25 12.5 8v8",
   check: "M5 12.5 10 17.5 19.5 7",
   alert: "M12 4.5 21 20H3zM12 10.5v4M12 17.25h.01",
+  work: "M4 8.5h16V19H4zM9 8.5V6.25A1.25 1.25 0 0 1 10.25 5h3.5A1.25 1.25 0 0 1 15 6.25V8.5M4 13h16M12 12v2",
+  star: "m12 4 2.4 5 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8z",
+  pin: "M9 4h6l-.75 5.5L17.5 13h-11l3.25-3.5zM12 13v7",
+  phone: "M7.5 3.5h9v17h-9zM11 17.5h2",
 } as const;
 export const Icon = ({ name }: { name: keyof typeof ICONS }) => (
   <svg class={`icon icon-${name}`} viewBox="0 0 24 24" aria-hidden="true"><path d={ICONS[name]} /></svg>
 );
-export const Page = ({ title, children, onBack }: { title: string; children?: ComponentChildren; onBack?: () => void }) => (
-  <header class="page">
-    {onBack && <button type="button" class="round" aria-label="Geri" onClick={onBack}><Icon name="back" /></button>}
-    <h1>{title}</h1>
-    {children}
-  </header>
+export const Back = ({ onClick, phone = false }: { onClick: () => void; phone?: boolean }) => (
+  <button type="button" class={`round back ${phone ? "phone-only" : ""}`} aria-label="Geri" onClick={onClick}><Icon name="back" /></button>
 );
+/** Telefonda alt çubuğa sığmayan Ayarlar, ana sayfaların sağ üstünde durur. */
+export const OpenSettings = createContext<(() => void) | undefined>(undefined);
+export function Page({ title, children, onBack }: { title: string; children?: ComponentChildren; onBack?: () => void }) {
+  const settings = useContext(OpenSettings);
+  return (
+    <header class="page">
+      {onBack && <Back onClick={onBack} />}
+      <h1>{title}</h1>
+      {children}
+      {!onBack && settings && <button type="button" class="round gear phone-only" aria-label="Ayarlar" onClick={settings}><Icon name="gear" /></button>}
+    </header>
+  );
+}

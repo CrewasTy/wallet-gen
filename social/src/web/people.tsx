@@ -1,6 +1,7 @@
 import { useMemo, useState } from "preact/hooks";
 import type { Client } from "../client";
 import { type Card, decodeInvite, encodeInvite, newId, safetyNumber } from "../crypto";
+import { shelf } from "../jobs";
 import * as S from "../state";
 import type { Props } from "./app";
 import { link } from "./link";
@@ -171,6 +172,7 @@ export function Friend({ c, s, go, id, onClose }: Props & { id: string; onClose:
       <ErrorLine text={t.error} />
       <div class="stack">
         <button type="button" class="primary" onClick={() => (onClose(), go("chats", id))}>Mesaj yaz</button>
+        {shelf(s).some(([, j]) => j.from === id) && <button type="button" onClick={() => (onClose(), go("jobs", `of.${id}`))}>Vitrinine bak</button>}
         <button type="button" onClick={() => setAsk("remove")}>Arkadaşlıktan çıkar</button>
         <button type="button" class="danger" onClick={() => setAsk("block")}>Engelle</button>
         <button type="button" class="quiet" onClick={onClose}>Kapat</button>
