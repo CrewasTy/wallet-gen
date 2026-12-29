@@ -4,6 +4,7 @@ import * as F from "../follow";
 import * as S from "../state";
 import { type Kind, type News, freshNews, newsList } from "../talk";
 import type { Props } from "./app";
+import { More } from "./media";
 import { FollowButton, Request, joinNames, nameOf } from "./person";
 import { Avatar, Page, ago } from "./ui";
 
@@ -52,7 +53,7 @@ export function NewsPage(p: Props) {
       <Requests {...p} />
       {part("Yeni", rows.filter(isNew))}
       {part("Daha önce", rows.filter((r) => !isNew(r)))}
-      {all.length > n && <button type="button" class="wide" onClick={() => setN(n + PAGE)}>Daha eskileri göster</button>}
+      {all.length > n && <More key={n} onMore={() => setN(n + PAGE)} />}
       {!all.length && !F.asking(s).length && (
         <div class="empty">
           <h2>Burası şimdilik sessiz</h2>

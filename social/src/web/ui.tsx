@@ -9,6 +9,10 @@ import { Media, useImage, useNear } from "./media";
 export const errorText = (e: unknown) =>
   e instanceof TypeError ? "Sunucuya ulaşılamadı. Bağlantını kontrol et." : e instanceof Error ? e.message : String(e);
 
+/** Hareketi azaltmak isteyenin cihazında kaydırma ve geçiş anında olur. */
+export const calm = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+export const toTop = () => scrollTo({ top: 0, behavior: calm() ? "instant" : "smooth" });
+
 /** Aynı anda tek iş çalıştırır; hatayı yakalayıp gösterilecek metne çevirir. `first`: önceki adımdan kalan hata. */
 export function useTask(first = ""): { busy: boolean; error: string; run: (fn: () => unknown) => Promise<boolean> } {
   const [busy, setBusy] = useState(false);
@@ -269,6 +273,7 @@ const ICONS = {
   people: "M12 11.5a3.75 3.75 0 1 0 0-7.5 3.75 3.75 0 0 0 0 7.5zM4.5 20c.4-4 3.4-6 7.5-6s7.1 2 7.5 6",
   back: "M14.5 5.5 8 12l6.5 6.5",
   next: "M9.5 5.5 16 12l-6.5 6.5",
+  up: "M12 19V5.5M6 11.5l6-6 6 6",
   drop: "M12 3.5c3.6 4.2 5.75 7 5.75 10a5.75 5.75 0 0 1-11.5 0c0-3 2.15-5.8 5.75-10zM9.25 14a2.75 2.75 0 0 0 2.75 2.75",
   lock: "M6 10.75h12V20H6zM8.75 10.75V8a3.25 3.25 0 0 1 6.5 0v2.75",
   key: "M15 14a5 5 0 1 0-4.7-3.3L4 17v3h3v-2h2v-2h2l1.3-2.3A5 5 0 0 0 15 14zM16 8.5h.01",

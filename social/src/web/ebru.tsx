@@ -2,11 +2,15 @@
 // Yöntem "mathematical marbling" (Lu, Jaffer, Jin, 2012): her damla öncekileri iter, tarak ve biz boyayı sürükler.
 import { useLayoutEffect, useRef } from "preact/hooks";
 import { type Dye, ebruOf } from "../look";
+import { calm } from "./ui";
 
 type Drop = { color: string; p: Float32Array };
 const TAU = Math.PI * 2;
-/** Çizimin uzun kenarı en çok bu kadar piksel. */
+/** Çizimin uzun kenarı en çok bu kadar piksel; daha sık ekranda fark gözle seçilmez. */
 const MAX_SIDE = 1800;
+const MAX_RATIO = 2;
+/** Çizim bir karede en çok bu kadar milisaniye sürer; gerisi sonraki kareye kalır, kaydırma takılmaz. */
+const SLICE = 5;
 
 /** Tohumlu rastgelelik (mulberry32). */
 function random(seed: number) {
@@ -30,8 +34,8 @@ function warp(all: Drop[], to: (x: number, y: number, out: [number, number]) => 
     }
 }
 
-/** Kenarı 1 olan kare için damlaları üretir. `scale`: kenarın piksel boyu; eğriler ona göre pürüzsüzleşir. */
-function marble({ pattern, colors }: Dye, seed: number, scale: number): Drop[] {
+/** Kenarı 1 olan kare için damlaları üretir; her adımda durup beklenebilir. `scale`: kenarın piksel boyu; eğriler ona göre pürüzsüzleşir. */
+function* marble({ pattern, colors }: Dye, seed: number, scale: number): Generator<void, Drop[]> {
   const r = random(seed * 7919 + 17);
   const all: Drop[] = [];
   const jitter = (k: number) => (r() - 0.5) * k;
@@ -57,11 +61,11 @@ function marble({ pattern, colors }: Dye, seed: number, scale: number): Drop[] {
     }
     all.push({ color, p });
   };
-  const spray = (count: number, min: number, max: number) => {
-    for (let i = 0; i < count; i++) drop(min + (max - min) * r() * r());
+  const spray = function* (count: number, min: number, max: number) {
+    for (let i = 0; i < count; i++) yield drop(min + (max - min) * r() * r());
   };
   /** Paralel çizgilerle boyayı sürükler: `down` dikey tarak, `back` gidiş geliş. */
-  const comb = (count: number, pull: number, reach: number, down: boolean, back: boolean) => {
+  const comb = function* (count: number, pull: number, reach: number, down: boolean, back: boolean) {
     for (let i = -1; i <= count + 1; i++) {
       const at = (i + 0.5) / count + jitter(0.3 / count);
       const force = back && i % 2 ? -pull : pull;
@@ -70,6 +74,7 @@ function marble({ pattern, colors }: Dye, seed: number, scale: number): Drop[] {
         out[0] = down ? x : x + k;
         out[1] = down ? y + k : y;
       });
+      yield;
     }
   };
   const swirl = (x: number, y: number, turn: number, reach: number) =>
@@ -89,33 +94,34 @@ function marble({ pattern, colors }: Dye, seed: number, scale: number): Drop[] {
     });
   };
 
-  spray(40, 0.07, 0.17);
-  spray(60, 0.025, 0.09);
-  spray(70, 0.004, 0.032);
-  comb(pattern === "sal" ? 4 : 6, 0.2, 0.05, false, true);
-  if (pattern === "tarak") comb(9, 0.1, 0.022, true, false);
+  yield* spray(40, 0.07, 0.17);
+  yield* spray(60, 0.025, 0.09);
+  yield* spray(70, 0.004, 0.032);
+  yield* comb(pattern === "sal" ? 4 : 6, 0.2, 0.05, false, true);
+  if (pattern === "tarak") yield* comb(9, 0.1, 0.022, true, false);
   if (pattern === "bulbul")
     for (let row = 0; row < 3; row++)
-      for (let col = 0; col < 4; col++) swirl((col + (row % 2) / 2) / 3 + jitter(0.05), (row + 0.5) / 3 + jitter(0.05), 6, 0.05);
+      for (let col = 0; col < 4; col++) yield swirl((col + (row % 2) / 2) / 3 + jitter(0.05), (row + 0.5) / 3 + jitter(0.05), 6, 0.05);
   if (pattern === "sal") {
-    wave(0.1, 0.8, false);
-    wave(0.09, 0.6, true);
-    for (let i = 0; i < 6; i++) swirl(r(), r(), (r() > 0.5 ? 1 : -1) * (2 + r() * 2.5), 0.1);
+    yield wave(0.1, 0.8, false);
+    yield wave(0.09, 0.6, true);
+    for (let i = 0; i < 6; i++) yield swirl(r(), r(), (r() > 0.5 ? 1 : -1) * (2 + r() * 2.5), 0.1);
   }
   return all;
 }
 
-function draw({ dye, seed }: { dye: Dye; seed: number }, w: number, h: number) {
+function* draw({ dye, seed }: { dye: Dye; seed: number }, w: number, h: number): Generator<void, HTMLCanvasElement> {
   const canvas = Object.assign(document.createElement("canvas"), { width: w, height: h });
   const side = Math.max(w, h);
   const g = canvas.getContext("2d")!;
   g.fillStyle = dye.colors[0]!;
   g.fillRect(0, 0, w, h);
-  for (const { color, p } of marble(dye, seed, side)) {
+  for (const { color, p } of yield* marble(dye, seed, side)) {
     g.fillStyle = color;
     g.beginPath();
     for (let i = 0; i < p.length; i += 2) g.lineTo(p[i]! * side, p[i + 1]! * side);
     g.fill();
+    yield;
   }
   return canvas;
 }
@@ -123,15 +129,16 @@ function draw({ dye, seed }: { dye: Dye; seed: number }, w: number, h: number) {
 /** Çizilmiş desenler: sayfa değişince yeniden çizilmez. Toplamı bu kadar pikseli aşınca en eskisi bırakılır. */
 const MAX_KEPT = 12e6;
 const kept = new Map<string, HTMLCanvasElement>();
-/** Deseni tuvale koyar. `ready`: yalnızca hazırda varsa. */
-function paint(canvas: HTMLCanvasElement, id: string, ready = false): boolean {
-  const e = ebruOf(id);
+function sizeOf(canvas: HTMLCanvasElement) {
   const { width, height } = canvas.getBoundingClientRect();
-  if (!e || !width) return false;
-  const k = Math.min(devicePixelRatio || 1, MAX_SIDE / Math.max(width, height));
-  const [w, h] = [Math.round(width * k), Math.round(height * k)];
+  const k = Math.min(devicePixelRatio || 1, MAX_RATIO, MAX_SIDE / Math.max(width, height));
+  return [Math.round(width * k), Math.round(height * k)] as const;
+}
+/** Hazır deseni tuvale koyar; daha çizilmemişse `false` döner. */
+function place(canvas: HTMLCanvasElement, id: string): boolean {
+  const [w, h] = sizeOf(canvas);
   const key = `${id} ${w} ${h}`;
-  const art = kept.get(key) ?? (ready ? undefined : draw(e, w, h));
+  const art = kept.get(key);
   if (!art) return false;
   kept.delete(key);
   kept.set(key, art);
@@ -142,24 +149,44 @@ function paint(canvas: HTMLCanvasElement, id: string, ready = false): boolean {
   return true;
 }
 
-/** Çizimler sırayla, kare başına bir tane: çok kapaklı sayfa takılmasın. */
-const queue: (() => void)[] = [];
+/** Deseni adım adım çizer, bitince yumuşakça açar. Sayfadan çıkan tuval için uğraşılmaz. */
+function* paint(canvas: HTMLCanvasElement, id: string): Generator<void, void> {
+  const e = ebruOf(id);
+  const [w, h] = sizeOf(canvas);
+  if (!e || !w || !h) return;
+  const key = `${id} ${w} ${h}`;
+  if (!kept.has(key)) {
+    const steps = draw(e, w, h);
+    let step = steps.next();
+    while (!step.done) {
+      yield;
+      if (!canvas.isConnected) return;
+      step = steps.next();
+    }
+    kept.set(key, step.value);
+  }
+  if (place(canvas, id) && !calm()) canvas.animate({ opacity: [0, 1] }, 250);
+}
+
+/** Çizimler sırayla, her karede kısa bir süre yapılır. */
+const queue: Generator<void, void>[] = [];
 const next = () => {
-  queue.shift()?.();
+  const until = performance.now() + SLICE;
+  while (queue.length && performance.now() < until) if (queue[0]!.next().done) queue.shift();
   if (queue.length) requestAnimationFrame(next);
 };
-const soon = (fn: () => void) => queue.push(fn) === 1 && requestAnimationFrame(next);
+const soon = (job: Generator<void, void>) => queue.push(job) === 1 && requestAnimationFrame(next);
 
 /** Ekrana yaklaşınca çizilir; uzun akışta görünmeyenler için iş yapılmaz. */
 export function Ebru({ id }: { id: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useLayoutEffect(() => {
-    if (paint(ref.current!, id, true)) return;
+    if (place(ref.current!, id)) return;
     const near = new IntersectionObserver((list) => {
       if (!list.some((x) => x.isIntersecting)) return;
       near.disconnect();
-      soon(() => ref.current && paint(ref.current, id));
-    }, { rootMargin: "50%" });
+      if (ref.current) soon(paint(ref.current, id));
+    }, { rootMargin: "100%" });
     near.observe(ref.current!);
     return () => near.disconnect();
   }, [id]);

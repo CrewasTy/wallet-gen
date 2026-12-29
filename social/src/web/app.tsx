@@ -21,7 +21,7 @@ import { usePlaces } from "./places";
 import { PostPage } from "./post";
 import { ProfileTab } from "./profile";
 import { Settings } from "./settings";
-import { Avatar, Icon, OpenNews } from "./ui";
+import { Avatar, Icon, OpenNews, toTop } from "./ui";
 import { WalletView } from "./wallet-view";
 
 const POLL = 4000;
@@ -225,7 +225,7 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
   const item = (t: Tab, icon: Parameters<typeof Icon>[0]["name"], label: string, n = 0) => (
     <button
       type="button" class={t === "news" || t === "wallet" || t === "settings" ? "desk-only" : ""}
-      aria-current={(t === "profile" ? mine : tab === t) ? "page" : undefined} onClick={() => go(t)}
+      aria-current={(t === "profile" ? mine : tab === t) ? "page" : undefined} onClick={() => (tab === t && !id ? toTop() : go(t))}
     >
       {t === "profile" ? <Avatar id={c.keys.id} name={s.me.name} size={24} /> : <Icon name={icon} />}
       <span>{label}</span>

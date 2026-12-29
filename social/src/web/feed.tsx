@@ -1,5 +1,6 @@
 // Akış: takip edilenlerin, grupların ve kendimizin paylaşımları, en yeniden eskiye. Sıralamayı kimse bozmaz.
-import { useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import type { Client } from "../client";
 import { fans, follows } from "../follow";
 import type { Post } from "../posts";
 import { addPost } from "../posts";
@@ -8,9 +9,10 @@ import type { Props } from "./app";
 import { Stage, isShort } from "./frame";
 import { prepareImage } from "./image";
 import { DyePicker } from "./look";
+import { More } from "./media";
 import { DraftView, FileInput, useDraft } from "./photo";
 import { AudienceSelect, PostView, audienceOf } from "./post";
-import { Avatar, Days, ErrorLine, Icon, Page, useTask } from "./ui";
+import { Avatar, Days, ErrorLine, Icon, Page, toTop, useTask } from "./ui";
 
 interface Item {
   id: string;
@@ -33,19 +35,57 @@ export function feedOf(s: S.State): Item[] {
   return [...items.values()].sort((a, b) => b.at - a.at);
 }
 
-const PAGE = 30;
+const PAGE = 10;
+/** Baştan bu kadar uzaklaşan, okuyor sayılır. */
+const TOP = 300;
+/** Akışın kaldığı yer: kaç kart açık, hangileri gösterildi. Sayfaya geri dönünce aynen durur. */
+const kept = new WeakMap<Client, { n: number; ids: string[] }>();
+
+/** Okurken gelen paylaşımlar kartları kaydırmasın diye bekletilir; başa dönünce ya da düğmeyle yerlerine girer. */
+function useSteady(c: Client, all: Item[]) {
+  const [, redraw] = useState(0);
+  const mem = useRef(kept.get(c) ?? { n: PAGE, ids: all.map((x) => x.id) }).current;
+  const settled = useRef(false);
+  kept.set(c, mem);
+  const known = new Set(mem.ids);
+  const fresh = all.filter((x) => !known.has(x.id));
+  const accept = () => {
+    mem.ids = all.map((x) => x.id);
+    redraw((k) => k + 1);
+  };
+  const own = fresh.some((x) => x.by.includes(c.keys.id) || x.post.from === c.keys.id);
+  // Başta duran ya da kendi paylaşan bekletilmez.
+  if (settled.current && (own || scrollY < TOP)) mem.ids = all.map((x) => x.id);
+  const byId = new Map(all.map((x) => [x.id, x]));
+  const items = mem.ids.flatMap((id) => byId.get(id) ?? []);
+  const waiting = all.length - items.length;
+  const latest = useRef<(() => void) | undefined>(undefined);
+  latest.current = all.some((x, i) => x.id !== mem.ids[i]) ? accept : undefined;
+  useEffect(() => {
+    settled.current = true;
+    const check = () => void (scrollY < TOP && latest.current?.());
+    check();
+    addEventListener("scroll", check, { passive: true });
+    return () => removeEventListener("scroll", check);
+  }, []);
+  const more = () => {
+    mem.n += PAGE;
+    redraw((k) => k + 1);
+  };
+  return { items, n: mem.n, more, waiting, accept };
+}
 
 export function Feed(p: Props) {
-  const { s, go } = p;
-  const [n, setN] = useState(PAGE);
-  const items = feedOf(s);
+  const { c, s, go } = p;
+  const { items, n, more, waiting, accept } = useSteady(c, feedOf(s));
   const alone = !follows(s).length && !S.live(s.groups).length;
   return (
     <>
       <Page title="Akış" />
       <Composer {...p} />
+      {waiting > 0 && <button type="button" class="primary fresh" onClick={() => (accept(), toTop())}><Icon name="up" />{waiting} yeni paylaşım</button>}
       {items.slice(0, n).map((x) => <PostView key={x.id} {...p} id={x.id} post={x.post} by={x.by} />)}
-      {items.length > n && <button type="button" class="wide" onClick={() => setN(n + PAGE)}>Daha eskileri göster</button>}
+      {items.length > n && <More key={n} onMore={more} />}
       {items.length > 0 && items.length <= n && !alone && <p class="end"><strong>Hepsini gördün.</strong> Akış burada biter: öneri, reklam ve sonsuz kaydırma yok.</p>}
       {alone && (
         <div class="empty">

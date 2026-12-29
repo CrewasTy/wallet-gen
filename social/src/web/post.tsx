@@ -122,7 +122,7 @@ export function PostView(p: CardProps) {
         </div>
         <div class="post-body">
           <div class="actions">
-            {(g || ref) && <button type="button" aria-pressed={liked} aria-label={liked ? "Beğenini geri al" : "Beğen"} disabled={t.busy} onClick={() => t.run(() => (g ? c.mutate((st, k) => P.toggleReact(st, k, id)) : c.like(id, post, ref!, c.pages.get(post.from)?.card)))}><Icon name="heart" />{likes > 0 && likes}</button>}
+            {(g || ref) && <button type="button" aria-pressed={liked} aria-label={liked ? "Beğenini geri al" : "Beğen"} onClick={() => t.run(() => (g ? c.mutate((st, k) => P.toggleReact(st, k, id)) : c.like(id, post, ref!, c.pages.get(post.from)?.card)))}><Icon name="heart" />{likes > 0 && likes}</button>}
             {(g || ref) && <button type="button" aria-label={count ? `${count} yorum` : "Yorum yaz"} onClick={whole ? () => document.getElementById("yorum")?.focus() : open}><Icon name="chat" />{count > 0 && count}</button>}
             {!mine && P.canShare(s, post) && <button type="button" aria-pressed={!!shared} aria-label={shared ? "Yeniden paylaştın" : "Yeniden paylaş"} onClick={() => setAsk(shared ? "unshare" : "share")}><Icon name="repeat" /></button>}
             <small class="push">{left(post.exp)}</small>

@@ -80,6 +80,13 @@ export function useImage(img?: ImageRef, wanted = true): { url: string; failed: 
   return shot ?? NONE;
 }
 
+/** Listenin sonuna yaklaşınca devamını kendiliğinden getirir. */
+export function More({ onMore }: { onMore: () => void }) {
+  const [ref, near] = useNear<HTMLButtonElement>();
+  useEffect(() => void (near && onMore()), [near]);
+  return <button ref={ref} type="button" class="wide" onClick={onMore}>Daha eskileri göster</button>;
+}
+
 /** Öğe ekrana yaklaşınca `true` olur; uzun listede görünmeyenler için indirme yapılmaz. */
 export function useNear<T extends Element>(skip = false) {
   const ref = useRef<T>(null);

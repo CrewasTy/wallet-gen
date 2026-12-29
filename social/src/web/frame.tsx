@@ -4,7 +4,7 @@ import { useState } from "preact/hooks";
 import { ebruOf } from "../look";
 import type { Post } from "../posts";
 import { Ebru } from "./ebru";
-import { useImage, useNear } from "./media";
+import { More, useImage, useNear } from "./media";
 import { Picture } from "./photo";
 import { Avatar, Icon, Rich, ago, colorOf } from "./ui";
 
@@ -76,7 +76,7 @@ export function Grid({ list, onOpen }: { list: [string, Post][]; onOpen: (id: st
           );
         })}
       </div>
-      {list.length > n && <button type="button" class="wide" onClick={() => setN(n + PAGE)}>Daha eskileri göster</button>}
+      {list.length > n && <More key={n} onMore={() => setN(n + PAGE)} />}
     </>
   );
 }
