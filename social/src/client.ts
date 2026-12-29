@@ -260,8 +260,11 @@ export class Client {
             changed = true;
           }
           for (const { d } of items) {
-            const m = openSeal(this.keys, unb64(d));
-            if (m) apply(this.state, this.keys, m);
+            // Bozuk bir mesaj atılır; arkasındakileri bekletmesin.
+            try {
+              const m = openSeal(this.keys, unb64(d));
+              if (m) apply(this.state, this.keys, m);
+            } catch {}
           }
           if (prune(this.state)) this.dirty = true;
           if (items.length) this.dirty = changed = true;

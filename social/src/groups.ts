@@ -419,7 +419,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
     if (g.status === "asked" && isRule(b.rule) && (b.rule.kind === "paid" || b.rule.kind === "fee")) s.groups[id] = { ...g, u, ...faceFrom(b, id), rule: b.rule, status: "offer" };
   } else if (m.t === "gno") {
     dropGroupContent(s, id);
-    s.groups[id] = { ...g, u, members: [], status: "closed", reason: String(b.reason).slice(0, 20) };
+    s.groups[id] = { ...g, u, members: [], status: "closed", reason: clean(b.reason, 20) };
   }
   return true;
 }

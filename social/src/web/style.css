@@ -412,7 +412,7 @@ dialog::backdrop { background: rgb(20 8 14 / 0.55); }
   .shell:has(.chat) > nav { display: none; }
   .shell > main:has(.chat) { padding: 0.5rem 0; }
   .chat { height: calc(100dvh - 1rem - env(safe-area-inset-bottom) - var(--above, 0px)); }
-  .chat header { padding: 0.25rem; }
+  .chat header { padding: 0.25rem 0.5rem 0.25rem 0.25rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cover { transition: none; }
