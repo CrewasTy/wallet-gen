@@ -1,193 +1,130 @@
-import { useMemo, useState } from "preact/hooks";
-import type { Client } from "../client";
-import { type Card, decodeInvite, encodeInvite, newId, safetyNumber } from "../crypto";
-import { shelf } from "../jobs";
+// Kişiler: takipçiler, takip edilenler, çemberler ve kişi ekleme.
+import { useState } from "preact/hooks";
+import { decodeInvite, decodeProfile, newId } from "../crypto";
+import * as F from "../follow";
 import * as S from "../state";
+import { plainName } from "../text";
 import type { Props } from "./app";
 import { link } from "./link";
-import { Block } from "./feed";
-import { Avatar, Confirm, CopyButton, ErrorLine, Modal, Page, Qr, useTask } from "./ui";
+import { Requests } from "./news";
+import { FollowButton } from "./person";
+import { DropFan, Invite } from "./profile";
+import { Avatar, ErrorLine, Icon, Modal, Page, Segments, useTask } from "./ui";
 
-export function People({ c, s, go, back }: Props) {
-  const [code, setCode] = useState(() => link.use("ekle"));
-  const [done, setDone] = useState("");
-  const [open, setOpen] = useState<string>();
+/** Bölümün sayfaları: takipçiler, `follows` ve `add`. */
+export function People(p: Props & { id?: string }) {
+  return p.id === "add" ? <AddPerson {...p} /> : <Lists {...p} what={p.id === "follows" ? "follows" : "fans"} />;
+}
+
+function Lists(p: Props & { what: "fans" | "follows" }) {
+  const { c, s, go, swap, visit, back, what } = p;
+  const [find, setFind] = useState("");
+  const [out, setOut] = useState<string>();
   const [circle, setCircle] = useState<string>();
-  const [guest, setGuest] = useState<string>();
-  const [ask, setAsk] = useState<"renew" | "qr">();
-  const t = useTask();
-  const act = useTask();
-  const mine = `${location.origin}/#ekle=${encodeInvite(S.myCard(s, c.keys))}`;
-  const by = (st: S.Contact["status"]) => S.live(s.contacts).filter(([, x]) => x.status === st);
-  const byName = (a: [string, S.Contact], b: [string, S.Contact]) => a[1].name.localeCompare(b[1].name, "tr");
+  const fans = F.fans(s);
+  const sent = S.live(s.contacts).filter(([, x]) => x.follow === "asked");
+  const follows = F.follows(s);
+  const q = plainName(find);
+  const all = what === "fans" ? fans : [...sent, ...follows];
+  const list = all.filter(([, x]) => plainName(x.name).includes(q)).sort((a, b) => Number(!b[1].name) - Number(!a[1].name) || a[1].name.localeCompare(b[1].name, "tr"));
+  const link = (id: string, x: S.Contact) =>
+    F.isFriend(x) ? "Arkadaşsınız" : what === "follows" ? (x.follow === "asked" ? (x.name ? "Yanıt bekleniyor" : `Kod: ${id.slice(0, 8)}`) : "Seni takip etmiyor")
+      : F.namesake(s, id, x.name) ? "Aynı adda bir tanıdığın var" : x.follow === "asked" ? "İsteğin yanıt bekliyor" : "";
   return (
     <>
-      <Page title="Kişiler" onBack={() => back("chats")} />
-      {by("incoming").length > 0 && (
-        <section class="list">
-          <h2>Seni eklemek isteyenler</h2>
-          {by("incoming").map(([id, x]) => (
-            <div class="person" key={id}>
-              <Avatar id={id} name={x.name} />
-              <span class="grow"><strong>{x.name}</strong><small>{S.namesake(s, id, x.name) ? "Aynı adda bir arkadaşın var" : "Adı doğrulanmadı"}</small></span>
-              <button type="button" class="primary" onClick={() => setGuest(id)}>İncele</button>
-            </div>
-          ))}
-        </section>
-      )}
-
-      <section class="panel">
-        <h2>Birini davet et</h2>
-        <p>Bağlantını güvendiğin bir kanaldan gönder. Bağlantıyı alan herkes sana istek gönderebilir; onaylamadan kimse bir şey göremez.</p>
-        <input readOnly aria-label="Davet bağlantın" value={mine} onFocus={(e) => e.currentTarget.select()} />
-        <div class="row">
-          <CopyButton text={mine} label="Bağlantıyı kopyala" />
-          <button type="button" onClick={() => setAsk("qr")}>Karekod</button>
-          <button type="button" class="quiet" onClick={() => setAsk("renew")}>Yenile</button>
-        </div>
-      </section>
-
-      <form
-        class="panel"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setDone("");
-          void t.run(async () => {
-            const card: Card = /^[+\d\s().-]+$/.test(code) ? await c.findByPhone(code) : decodeInvite(code);
-            const r = await c.mutate((st, k) => S.addByInvite(st, k, card));
-            setDone(r === "accepted" ? "Artık arkadaşsınız." : "İstek gönderildi. Onaylanınca burada görünecek.");
-            setCode("");
-          });
-        }}
-      >
-        <h2>Birini ekle</h2>
-        <p>Davet bağlantısını yapıştır ya da numarasını yaz. Numarayla yalnızca buna izin verenler bulunur.</p>
-        <div class="inline">
-          <input aria-label="Davet bağlantısı ya da telefon numarası" placeholder="Bağlantı ya da +90 532 123 45 67" autocomplete="off" value={code} onInput={(e) => setCode(e.currentTarget.value)} />
-          <button class="primary" disabled={!code.trim() || t.busy}>İstek gönder</button>
-        </div>
-        <ErrorLine text={t.error} />
-        {done && <p role="status">{done}</p>}
-      </form>
-
+      <Page title="Kişiler" onBack={() => back("profile")}><button type="button" class="primary push" onClick={() => go("people", "add")}>Kişi ekle</button></Page>
+      <Requests {...p} />
+      <Segments bare legend="Hangi liste" value={what} options={[["fans", `Takipçiler ${fans.length}`], ["follows", `Takip ${follows.length}`]]} onChange={(x) => swap("people", x)} />
       <section class="list">
-        <h2>Arkadaşlar</h2>
-        {by("active").sort(byName).map(([id, x]) => (
-          <button type="button" class="person" key={id} onClick={() => setOpen(id)}>
-            <Avatar id={id} name={x.name} />
-            <span class="grow"><strong>{x.name}</strong><small>{x.verified ? "Kimliği doğrulandı" : "Kimliği doğrulanmadı"}</small></span>
-          </button>
-        ))}
-        {!by("active").length && <p class="meta">Davetin kabul edilince arkadaşların burada listelenir.</p>}
-        <ErrorLine text={act.error} />
-        {by("pending").map(([id]) => (
-          <div class="person" key={id}>
-            <span class="grow"><strong>Yanıt bekleniyor</strong><small>Kod: {id.slice(0, 8)}</small></span>
-            <button type="button" class="quiet" disabled={act.busy} onClick={() => act.run(() => c.mutate((st) => S.removeContact(st, id)))}>İsteği geri çek</button>
-          </div>
-        ))}
+        {all.length > 8 && <input type="search" aria-label="Kişilerde ara" placeholder="Ara" value={find} onInput={(e) => setFind(e.currentTarget.value)} />}
+        {list.map(([id, x]) => {
+          const name = x.name || "Yanıt bekleniyor";
+          return (
+            <div class="person" key={id}>
+              <button type="button" class="person plain grow" onClick={() => visit({ id, name: x.name })}>
+                <Avatar id={id} name={name} /><span class="grow"><strong>{name}</strong><small>{link(id, x)}{S.get(s.prefs, id)?.verified && " · Doğrulandı"}</small></span>
+              </button>
+              {what === "follows" || !x.follow ? <FollowButton c={c} s={s} id={id} name={x.name || "Bu kişi"} short /> : null}
+              {what === "fans" && <button type="button" class="round" aria-label={`${x.name} takipçilerimden çıkar`} onClick={() => setOut(id)}><Icon name="close" /></button>}
+            </div>
+          );
+        })}
+        {!list.length && <p class="meta">{q ? "Bu adda kimse yok." : what === "fans" ? "Henüz takipçin yok. Bağlantını gönder, isteyen seni takip etsin." : "Henüz kimseyi takip etmiyorsun."}</p>}
       </section>
+      <p class="end">Birbirini takip eden iki kişi arkadaş olur ve mesajlaşabilir. Listelerini kimin göreceğini <button type="button" class="link" onClick={() => go("settings", "privacy")}>gizlilik ayarlarından</button> seçersin.</p>
 
       <section class="list">
         <h2>Çemberler</h2>
         <p class="meta">Paylaşımı yalnızca bir çembere gönderebilirsin. Çemberleri ve kimlerin içinde olduğunu senden başka kimse görmez.</p>
         {S.live(s.circles).map(([id, x]) => (
           <button type="button" class="person" key={id} onClick={() => setCircle(id)}>
-            <span class="grow"><strong>{x.name}</strong><small>{x.members.length} kişi</small></span>
+            <span class="grow"><strong>{x.name}</strong><small>{x.members.length} kişi</small></span><Icon name="next" />
           </button>
         ))}
         <button type="button" onClick={() => setCircle(newId())}>Yeni çember</button>
       </section>
-
-      {open && S.get(s.contacts, open) && <Friend c={c} s={s} go={go} id={open} onClose={() => setOpen(undefined)} />}
+      {out && S.get(s.contacts, out) && <DropFan c={c} id={out} name={S.get(s.contacts, out)!.name} onClose={() => setOut(undefined)} />}
       {circle && <CircleEditor c={c} s={s} id={circle} onClose={() => setCircle(undefined)} />}
-      {guest && S.get(s.contacts, guest)?.status === "incoming" && <Guest c={c} s={s} id={guest} onClose={() => setGuest(undefined)} />}
-      {ask === "qr" && (
-        <Modal title="Davet karekodun" onClose={() => setAsk(undefined)}>
-          <Qr text={mine} label="Davet karekodun" />
-          <p>Yanındaki arkadaşın telefonunun kamerasıyla okutsun. Sana istek gelir, sen onaylarsın.</p>
-          <button type="button" onClick={() => setAsk(undefined)}>Kapat</button>
-        </Modal>
-      )}
-      {ask === "renew" && (
-        <Confirm
-          title="Davet bağlantısı yenilensin mi?" action="Yenile" onClose={() => setAsk(undefined)}
-          body="Daha önce gönderdiğin bağlantılarla yeni istek gelemez. Mevcut arkadaşların etkilenmez."
-          onConfirm={() => c.mutate(S.rotateToken)}
-        />
-      )}
     </>
   );
 }
 
-/** Tanınmayan birinden gelen istek. Kabul etmeden önce neyin doğrulanmadığı söylenir. */
-function Guest({ c, s, id, onClose }: { c: Client; s: S.State; id: string; onClose: () => void }) {
-  const { name } = S.get(s.contacts, id)!;
-  const twin = S.namesake(s, id, name);
-  const [block, setBlock] = useState(false);
+function AddPerson({ c, s, visit, back }: Props) {
+  const [code, setCode] = useState(() => link.use("ekle"));
+  const [both, setBoth] = useState(true);
+  const [done, setDone] = useState(false);
   const t = useTask();
-  const run = async (fn: () => unknown) => (await t.run(fn)) && onClose();
-  if (block) return <Block c={c} id={id} name={name} onClose={onClose} />;
   return (
-    <Modal title={`${name} seni eklemek istiyor`} onClose={onClose}>
-      {twin && <p class="note alarm"><strong>Dikkat:</strong> {name} adında bir arkadaşın zaten var ve bu o hesap değil. Kabul etmeden önce arkadaşına başka bir yoldan sor.</p>}
-      <p>Bu adı kendisi yazdı, biz doğrulayamayız. Böyle bir istek beklemiyorsan reddet; reddettiğini öğrenmez.</p>
-      <p class="meta">Kabul edersen yeni paylaşımlarını görür ve sana yazabilir. Kimseye kelimelerini, parolanı ya da onay kodunu verme.</p>
-      <ErrorLine text={t.error} />
-      <div class="stack">
-        <button type="button" class={twin ? "" : "primary"} disabled={t.busy} onClick={() => run(() => c.mutate((st, k) => S.accept(st, k, id)))}>{twin ? "Yine de kabul et" : "Kabul et"}</button>
-        <button type="button" class={twin ? "primary" : ""} disabled={t.busy} onClick={() => run(() => c.mutate((st) => S.removeContact(st, id)))}>Reddet</button>
-        <button type="button" class="danger" onClick={() => setBlock(true)}>Engelle</button>
-        <button type="button" class="quiet" onClick={onClose}>Sonra karar vereceğim</button>
-      </div>
-    </Modal>
+    <>
+      <Page title="Kişi ekle" onBack={() => back("people")} />
+      <form
+        class="panel"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setDone(false);
+          void t.run(async () => {
+            if (code.includes("profil=")) {
+              const { sign, page } = decodeProfile(code);
+              return visit({ id: sign, name: "", page });
+            }
+            const card = /^[+\d\s().-]+$/.test(code) ? await c.findByPhone(code) : decodeInvite(code);
+            await c.mutate((st, k) => {
+              F.follow(st, k, card, { welcome: both });
+              if (both) F.approve(st, card.sign);
+            });
+            setDone(true);
+            setCode("");
+          });
+        }}
+      >
+        <h2>Birini takip et</h2>
+        <label>
+          Bağlantısı ya da telefon numarası
+          <input autocomplete="off" placeholder="+90 532 123 45 67" value={code} onInput={(e) => setCode(e.currentTarget.value)} />
+          <small>Numarayla yalnızca buna izin verenler bulunur.</small>
+        </label>
+        <label class="setting">
+          <input type="checkbox" checked={both} onChange={(e) => setBoth(e.currentTarget.checked)} />
+          <span>O da beni takip edebilsin<small>İsterse onayını beklemeden takip eder. Birbirinizi takip edince mesajlaşabilirsiniz.</small></span>
+        </label>
+        <ErrorLine text={t.error} />
+        {done && <p class="note" role="status">İstek gönderildi. Onaylanınca paylaşımları akışında görünür.</p>}
+        <button class="primary" disabled={!code.trim() || t.busy}>{t.busy ? "Gönderiliyor…" : "İstek gönder"}</button>
+      </form>
+      <section class="panel">
+        <h2>Seni bulsunlar</h2>
+        <Invite c={c} s={s} />
+      </section>
+    </>
   );
 }
 
-export function Friend({ c, s, go, id, onClose }: Pick<Props, "c" | "s" | "go"> & { id: string; onClose: () => void }) {
-  const x = S.get(s.contacts, id)!;
-  const [ask, setAsk] = useState<"remove" | "block">();
-  const number = useMemo(() => safetyNumber(S.myCard(s, c.keys), x), [x.sign, x.box]);
-  const t = useTask();
-  if (ask === "block") return <Block c={c} id={id} name={x.name} onClose={onClose} />;
-  if (ask)
-    return (
-      <Confirm
-        title={`${x.name} çıkarılsın mı?`} action="Arkadaşlıktan çıkar" onClose={onClose}
-        body="Birbirinizin paylaşımlarını ve mesajlarını artık göremezsiniz. Davet bağlantın da yenilenir."
-        onConfirm={() => c.mutate((st) => S.removeContact(st, id))}
-      />
-    );
-  return (
-    <Modal title={x.name} onClose={onClose}>
-      {x.phone && <p><a href={`tel:${x.phone}`}>{x.phone}</a></p>}
-      <p>Bu güvenlik numarasını {x.name} ile yüz yüze ya da telefonda karşılaştırın. İkinizde de aynıysa araya giren kimse yoktur.</p>
-      <p class="safety">{number}</p>
-      <label class="check">
-        <input type="checkbox" checked={x.verified === true} disabled={t.busy} onChange={(e) => {
-          const on = e.currentTarget.checked;
-          void t.run(() => c.mutate((st) => S.setVerified(st, id, on)));
-        }} />
-        Karşılaştırdık, numaralar aynı
-      </label>
-      <ErrorLine text={t.error} />
-      <div class="stack">
-        <button type="button" class="primary" onClick={() => (onClose(), go("chats", id))}>Mesaj yaz</button>
-        {shelf(s).some(([, j]) => j.from === id) && <button type="button" onClick={() => (onClose(), go("jobs", `of.${id}`))}>Vitrinine bak</button>}
-        <button type="button" onClick={() => setAsk("remove")}>Arkadaşlıktan çıkar</button>
-        <button type="button" class="danger" onClick={() => setAsk("block")}>Engelle</button>
-        <button type="button" class="quiet" onClick={onClose}>Kapat</button>
-      </div>
-    </Modal>
-  );
-}
-
-function CircleEditor({ c, s, id, onClose }: { c: Client; s: S.State; id: string; onClose: () => void }) {
+function CircleEditor({ c, s, id, onClose }: Pick<Props, "c" | "s"> & { id: string; onClose: () => void }) {
   const old = S.get(s.circles, id);
   const [name, setName] = useState(old?.name ?? "");
   const [members, setMembers] = useState(old?.members ?? []);
   const t = useTask();
-  const friends = S.friends(s);
+  const fans = F.fans(s).sort((a, b) => a[1].name.localeCompare(b[1].name, "tr"));
   return (
     <Modal title={old ? "Çemberi düzenle" : "Yeni çember"} onClose={onClose}>
       <form onSubmit={async (e) => {
@@ -196,14 +133,14 @@ function CircleEditor({ c, s, id, onClose }: { c: Client; s: S.State; id: string
       }}>
         <label>Çemberin adı<input required maxLength={S.MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} /></label>
         <fieldset>
-          <legend>Kimler içinde</legend>
-          {friends.map(([f, x]) => (
+          <legend>Takipçilerinden kimler içinde</legend>
+          {fans.map(([f, x]) => (
             <label class="check" key={f}>
               <input type="checkbox" checked={members.includes(f)} onChange={(e) => setMembers(e.currentTarget.checked ? [...members, f] : members.filter((m) => m !== f))} />
               {x.name}
             </label>
           ))}
-          {!friends.length && <p class="meta">Önce arkadaş eklemelisin.</p>}
+          {!fans.length && <p class="meta">Önce takipçin olmalı.</p>}
         </fieldset>
         <ErrorLine text={t.error} />
         <div class="stack">
@@ -215,4 +152,3 @@ function CircleEditor({ c, s, id, onClose }: { c: Client; s: S.State; id: string
     </Modal>
   );
 }
-

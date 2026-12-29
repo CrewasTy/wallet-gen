@@ -2,17 +2,21 @@ import { useEffect, useState } from "preact/hooks";
 import type { Client } from "../client";
 import { type Config, serverConfig } from "../config";
 import { newId } from "../crypto";
+import { fans } from "../follow";
 import * as G from "../groups";
 import { shelf } from "../jobs";
 import { ebruFor } from "../look";
+import { deletePost } from "../posts";
 import * as S from "../state";
 import { type Asset, WalletNet, assetById, exact, loadView, parseAmount, priceText } from "../wallet";
 import type { Props } from "./app";
-import { Block, Composer, PostView, nameOf } from "./feed";
+import { Composer } from "./feed";
 import { prepareImage } from "./image";
 import { link } from "./link";
 import { WallPicker } from "./look";
+import { Block, Name, nameOf } from "./person";
 import { Poster, useDraft } from "./photo";
+import { PostView } from "./post";
 import { Avatar, Back, Confirm, CopyButton, ErrorLine, Faces, Icon, Modal, Page, Qr, Rich, Segments, useTask } from "./ui";
 import { Pay } from "./wallet-view";
 
@@ -64,7 +68,7 @@ function Groups({ c, s, go }: Props) {
           const [tasks, fresh] = [todo(s, id, g), S.freshIn(s, c.keys, id)];
           return (
             <button type="button" class="card poster-card" key={id} onClick={() => go("groups", id)}>
-              <Poster c={c} cover={g.cover} photo={g.photo}>
+              <Poster cover={g.cover} photo={g.photo}>
                 {star(id) > 0 && <Icon name="star" />}
                 <strong>{g.name}</strong>
               </Poster>
@@ -153,7 +157,7 @@ function GroupForm({ c, s, swap, back: leave, id }: Props & { id?: string }) {
         <div class="card">
           {cover === "photo" && draft
             ? <span class="poster big photo-cover"><img src={draft.url} alt="" /><strong>{name || "Grubunun adı"}</strong></span>
-            : <Poster c={c} cover={cover} photo={old?.photo} big><strong>{name || "Grubunun adı"}</strong></Poster>}
+            : <Poster cover={cover} photo={old?.photo} big><strong>{name || "Grubunun adı"}</strong></Poster>}
         </div>
         <section class="panel">
           <label>Grubun adı<input required maxLength={S.MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} /></label>
@@ -225,7 +229,7 @@ function GroupForm({ c, s, swap, back: leave, id }: Props & { id?: string }) {
 /* ---------- Grubun sayfası ---------- */
 
 function GroupPage(p: Props & { id: string }) {
-  const { c, s, go, back, id } = p;
+  const { c, s, go, back, visit, id } = p;
   const g = S.get(s.groups, id);
   const [open, setOpen] = useState<"options" | "leave" | "invite">();
   const fresh = S.freshIn(s, c.keys, id);
@@ -246,7 +250,7 @@ function GroupPage(p: Props & { id: string }) {
     <section class="card hero">
       <Back onClick={() => back("groups")} />
       {isInside(g) && <button type="button" class="round options" aria-label="Grup seçenekleri" onClick={() => setOpen("options")}><Icon name="more" /></button>}
-      <Poster c={c} cover={g.cover} photo={g.photo} big><h1>{g.name}</h1></Poster>
+      <Poster cover={g.cover} photo={g.photo} big><h1>{g.name}</h1></Poster>
       <div class="hero-body">
         {g.about && <p><Rich text={g.about} /></p>}
         {children}
@@ -301,7 +305,7 @@ function GroupPage(p: Props & { id: string }) {
             <section>
               <h2>{g.total} üye</h2>
               {[...g.members.filter((m) => m.sign === c.keys.id), ...others].map((m) => (
-                <div class="person" key={m.sign}><Avatar id={m.sign} name={m.name} size={32} /><span class="grow">{m.name}</span><small>{m.sign === g.owner ? "Sahibi" : m.sign === c.keys.id ? "Sen" : ""}</small></div>
+                <div class="person" key={m.sign}><Avatar id={m.sign} name={m.name} size={32} /><span class="grow"><Name s={s} visit={visit} who={{ id: m.sign, name: nameOf(c, s, m.sign, id) }} /></span><small>{m.sign === g.owner ? "Sahibi" : m.sign === c.keys.id ? "Sen" : ""}</small></div>
               ))}
             </section>
           )}
@@ -401,21 +405,21 @@ function View({ c, s, id }: { c: Client; s: S.State; id: string }) {
 function Invite({ c, s, id, g, onClose }: Props & { id: string; g: G.Group; onClose: () => void }) {
   const t = useTask();
   const url = `${location.origin}/#grup=${G.groupLink(s, c.keys, id)}`;
-  const friends = g.status === "owner" ? S.friends(s).filter(([f]) => !g.members.some((m) => m.sign === f)) : [];
+  const list = g.status === "owner" ? fans(s).filter(([f]) => !g.members.some((m) => m.sign === f)) : [];
   return (
     <Modal title="Gruba davet et" onClose={onClose}>
       <Qr text={url} label="Grubun karekodu" />
       <CopyButton text={url} label="Bağlantıyı kopyala" />
       <p class="meta">{g.rule.kind === "free" ? "Bağlantıyı alan herkes girebilir." : g.rule.kind === "invite" ? "Bağlantıyla gelenler senin onayını bekler." : "Bağlantıyla gelenler ücreti ödeyince girer."}</p>
-      {friends.length > 0 && (
+      {list.length > 0 && (
         <section>
-          <h2>Arkadaşların</h2>
-          {friends.map(([f, x]) => {
+          <h2>Takipçilerin</h2>
+          {list.map(([f, x]) => {
             const asked = S.get(s.joins, `${id}.${f}`)?.status === "invited";
             return (
               <div class="person" key={f}>
                 <Avatar id={f} name={x.name} size={32} /><span class="grow">{x.name}</span>
-                <button type="button" disabled={asked || t.busy} onClick={() => t.run(() => c.mutate((st, k) => G.inviteToGroup(st, k, id, f)))}>{asked ? "Davet edildi" : "Davet et"}</button>
+                <button type="button" disabled={asked || t.busy} onClick={() => t.run(() => c.mutate((st) => G.inviteToGroup(st, id, f)))}>{asked ? "Davet edildi" : "Davet et"}</button>
               </div>
             );
           })}
@@ -471,7 +475,7 @@ function Reports({ c, s, id }: { c: Client; s: S.State; id: string }) {
             <p class="clip"><strong>{nameOf(c, s, p.from, id)}</strong> {p.text || "Fotoğraf"}</p>
             {reports.map((r) => <p class="meta" key={r.from}>{nameOf(c, s, r.from, id)}: {r.why}</p>)}
             <div class="row">
-              <button type="button" disabled={t.busy} onClick={() => t.run(() => c.mutate((st, k) => S.deletePost(st, k, pid, true)))}>Gruptan kaldır</button>
+              <button type="button" disabled={t.busy} onClick={() => t.run(() => c.mutate((st, k) => deletePost(st, k, pid, true)))}>Gruptan kaldır</button>
               {p.from !== c.keys.id && <button type="button" onClick={() => setOut(p.from)}>Kişiyi engelle</button>}
               <button type="button" class="quiet" disabled={t.busy} onClick={() => t.run(() => c.mutate((st) => G.closeReports(st, pid)))}>Yok say</button>
             </div>
@@ -479,7 +483,7 @@ function Reports({ c, s, id }: { c: Client; s: S.State; id: string }) {
         );
       })}
       <ErrorLine text={t.error} />
-      {out && <Block c={c} id={out} name={nameOf(c, s, out, id)} onClose={() => setOut(undefined)} />}
+      {out && <Block c={c} s={s} id={out} name={nameOf(c, s, out, id)} onClose={() => setOut(undefined)} />}
     </section>
   );
 }
@@ -506,7 +510,7 @@ function Manage(p: Props & { id: string }) {
         </button>
         <button type="button" class="person" onClick={() => setAsk("invite")}>
           <Icon name="people" />
-          <span class="grow"><strong>Davet et</strong><small>Bağlantı, karekod ya da arkadaş listenden</small></span>
+          <span class="grow"><strong>Davet et</strong><small>Bağlantı, karekod ya da takipçilerinden</small></span>
           <Icon name="next" />
         </button>
       </section>

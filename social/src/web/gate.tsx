@@ -9,6 +9,7 @@ import { dropAlerts } from "./alerts";
 import { link } from "./link";
 import { applyTheme, forgetTheme } from "./look";
 import { Notice, useConfig } from "./notice";
+import { Visitor } from "./visitor";
 import { MakePhrase } from "./words";
 import { CodeStep, Confirm, ErrorLine, Page, PhoneField, PhoneSteps, Segments, askCode, errorText, useTask } from "./ui";
 
@@ -44,11 +45,31 @@ export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
   const [entry, setEntry] = useState<Entry>({ phone: "", pw: "" });
   const [anew, setAnew] = useState(false);
   const [notice, setNotice] = useState(false);
+  /** Açık profil bağlantısıyla gelen, hesabı olmadan da bakabilir. */
+  const [looking, setLooking] = useState(!hasDeviceKey() && !!link.profile());
+  const [, redraw] = useState(0);
   const phone = useConfig()?.sms !== false;
   const joining = mode === "join";
   const back = () => (setAnew(false), setView("welcome"));
   const rules = (text: string) => <button type="button" class="link" onClick={() => (setNotice(true), scrollTo(0, 0))}>{text}</button>;
   const terms = <>Kayıt olarak {rules("kuralları ve gizlilik bildirimini")} kabul edersin.</>;
+  // Bu ekrandayken açılan bağlantı da işlesin.
+  useEffect(() => {
+    const hash = () => {
+      if (link.take()) (redraw((n) => n + 1), setLooking(!hasDeviceKey() && !!link.profile()));
+    };
+    addEventListener("hashchange", hash);
+    return () => removeEventListener("hashchange", hash);
+  }, []);
+  const target = link.profile();
+  if (looking && target) return <Visitor key={target.sign} target={target} onEnter={(who, ref) => (link.aim(who, ref), setLooking(false), scrollTo(0, 0))} />;
+  const arrived = target ? (
+    <div class="note stack">
+      <p>Bir profil bağlantısıyla geldin. Girince açılacak.</p>
+      <div class="row"><button type="button" onClick={() => setLooking(true)}>Girmeden bak</button></div>
+    </div>
+  ) : link.is("profil") ? <p class="note">Bu profil bağlantısı eksik ya da hatalı. Tamamını kopyaladığından emin ol.</p>
+    : link.waiting() && <p class="note">Bir davetle geldin. Girince seni bekliyor olacak.</p>;
   return (
     <>
       {notice && (
@@ -66,7 +87,7 @@ export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
             <>
               <h1>Perde'ye hoş geldin.</h1>
               <p class="lead">Senin gizliliğin, bizim sunumumuz.</p>
-              {link.waiting() && <p class="note">Bir davetle geldin. Girince seni bekliyor olacak.</p>}
+              {arrived}
               <Segments bare legend="Kayıt ol ya da giriş yap" value={mode} options={[["join", "Kayıt ol"], ["enter", "Giriş yap"]]} onChange={setMode} />
               {joining || !phone ? (
                 <div class="stack">
@@ -83,7 +104,7 @@ export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
           )}
           {view === "phone" && <Phone entry={joining ? undefined : entry} anew={anew} terms={terms} onOpen={onOpen} back={back} />}
           {view === "wallet" && <ByWallet joining={joining} terms={terms} onOpen={onOpen} back={back} />}
-          {view === "unlock" && <Unlock onOpen={onOpen} forget={() => (wipeDevice(), applyTheme(), setMode("enter"), setView("welcome"))} />}
+          {view === "unlock" && <Unlock note={arrived} onOpen={onOpen} forget={() => (wipeDevice(), applyTheme(), setMode("enter"), setView("welcome"))} />}
         </main>
       </div>
     </>
@@ -336,7 +357,7 @@ function Create({ ticket, wallet, password = "", onOpen }: { ticket?: Ticket; wa
       <label>
         Adın
         <input autocomplete="off" required maxLength={MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} />
-        <small>Takma ad olabilir. Yalnızca arkadaşların ve istek gönderdiğin kişiler görür.</small>
+        <small>Takma ad olabilir, sonra değiştirirsin. Profilin gizli başlar: adını yalnızca takipçilerin, istek gönderdiklerin ve gruplarındakiler görür.</small>
       </label>
       {!password && <PasswordField {...(wallet && DEVICE)} value={pw} onChange={setPw} />}
       {ticket && (
@@ -354,7 +375,7 @@ function Create({ ticket, wallet, password = "", onOpen }: { ticket?: Ticket; wa
   );
 }
 
-function Unlock({ onOpen, forget }: { onOpen: (c: Client) => void; forget: () => void }) {
+function Unlock({ note, onOpen, forget }: { note: ComponentChildren; onOpen: (c: Client) => void; forget: () => void }) {
   const [pw, setPw] = useState("");
   const [ask, setAsk] = useState(false);
   const t = useTask();
@@ -373,6 +394,7 @@ function Unlock({ onOpen, forget }: { onOpen: (c: Client) => void; forget: () =>
       }}
     >
       <h1>Perde kapalı</h1>
+      {note}
       <OwnPassword focus value={pw} onChange={setPw} />
       <ErrorLine text={t.error} />
       <div class="stack">

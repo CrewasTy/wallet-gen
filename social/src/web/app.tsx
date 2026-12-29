@@ -1,7 +1,9 @@
 import { render } from "preact";
-import { useEffect, useErrorBoundary, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useErrorBoundary, useLayoutEffect, useMemo, useState } from "preact/hooks";
 import type { Client } from "../client";
+import { friends } from "../follow";
 import { waitingOrders } from "../jobs";
+import type { Person } from "../page";
 import * as S from "../state";
 import { WalletNet } from "../wallet";
 import { clearAlerts, renewAlerts } from "./alerts";
@@ -12,9 +14,14 @@ import { GroupsTab, todo } from "./groups-view";
 import { JobsTab } from "./jobs-view";
 import { link } from "./link";
 import { Wall, applyTheme } from "./look";
+import { Album, Media } from "./media";
+import { NewsPage, newsCount } from "./news";
 import { People } from "./people";
+import { usePlaces } from "./places";
+import { PostPage } from "./post";
+import { ProfileTab } from "./profile";
 import { Settings } from "./settings";
-import { Icon, OpenSettings } from "./ui";
+import { Avatar, Icon, OpenNews } from "./ui";
 import { WalletView } from "./wallet-view";
 
 const POLL = 4000;
@@ -25,7 +32,7 @@ const AWAY = 3 * 60_000;
 const PAYMENT_POLL = 15_000;
 const net = new WalletNet();
 
-export type Tab = "feed" | "groups" | "jobs" | "chats" | "people" | "wallet" | "settings";
+export type Tab = "feed" | "news" | "groups" | "jobs" | "chats" | "profile" | "people" | "post" | "wallet" | "settings";
 type Place = [Tab, string?];
 export type Go = (...place: Place) => void;
 export interface Props {
@@ -36,6 +43,8 @@ export interface Props {
   swap: Go;
   /** Gelinen sayfaya döner; oturum bu sayfada başladıysa verilen üst sayfaya geçer. */
   back: Go;
+  /** Kişinin profilini açar. Kendimizsek kendi profilimiz açılır. */
+  visit: (who: Person) => void;
 }
 
 function App({ initial = null }: { initial?: Client | null }) {
@@ -85,27 +94,35 @@ function Safe({ children, leave }: { children: preact.ComponentChildren; leave: 
   );
 }
 
+/** Bağlantıyla gelindiyse açılacak sayfa. */
+function arrival(c: Client): Place | undefined {
+  if (link.is("grup")) return ["groups"];
+  if (link.is("ekle")) return ["people", "add"];
+  const target = link.profile();
+  link.use("profil");
+  if (!target) return;
+  c.meet({ id: target.sign, name: "", page: target.page });
+  return ["profile", target.sign];
+}
+
 function Home({ c, lock }: { c: Client; lock: () => void }) {
   const [, redraw] = useState(0);
   const [online, setOnline] = useState(true);
-  const [[tab, id], setPlace] = useState<Place>([link.target() ?? "feed"]);
-  // Geri tuşu için: tarayıcı geçmişine yalnızca bir sıra numarası yazılır, nereye gidildiği bellekte kalır.
-  const places = useRef(new Map<number, Place>([[history.state?.n ?? 0, [tab, id]]]));
-  const show = (place: Place) => {
-    setPlace(place);
-    scrollTo(0, 0);
+  const places = usePlaces<Place>(() => arrival(c) ?? ["feed"], ["feed"]);
+  const [tab, id] = places.place;
+  const go: Go = (...place) => places.go(place);
+  const swap: Go = (...place) => places.swap(place);
+  const back: Go = (...parent) => places.back(parent);
+  const visit = (who: Person) => {
+    if (who.id === c.keys.id) return go("profile");
+    c.meet(who);
+    go("profile", who.id);
   };
-  const go: Go = (...place) => {
-    const n = (history.state?.n ?? 0) + 1;
-    places.current.set(n, place);
-    history.pushState({ n }, "");
-    show(place);
-  };
-  const swap: Go = (...place) => {
-    places.current.set(history.state?.n ?? 0, place);
-    show(place);
-  };
-  const back: Go = (...parent) => (places.current.has((history.state?.n ?? 0) - 1) ? history.back() : swap(...parent));
+  const media = useMemo<Media>(() => ({
+    album: new Album((img) => c.fetchImage(img)),
+    face: (x) => (x === c.keys.id ? c.state.face.photo : (S.get(c.state.contacts, x)?.photo ?? c.pages.get(x)?.photo ?? c.met.get(x)?.photo)),
+  }), [c]);
+  useEffect(() => () => media.album.close(), [media]);
   const { theme } = c.state.look;
   useLayoutEffect(() => applyTheme(theme), [theme]);
 
@@ -161,9 +178,8 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     const move = () => void (left || touch());
     void renewAlerts(c).catch(() => {});
     void clearAlerts().catch(() => {});
-    const pop = (e: PopStateEvent) => show(places.current.get(e.state?.n ?? 0) ?? ["feed"]);
     const hash = () => {
-      if (link.take()) go(link.target()!);
+      if (link.take()) go(...(arrival(c) ?? ["people", "add"]));
     };
     const events = ["pointerdown", "keydown", "scroll"] as const;
     events.forEach((e) => addEventListener(e, touch, { passive: true }));
@@ -173,7 +189,6 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
     document.addEventListener("visibilitychange", wake);
     addEventListener("online", wake);
     addEventListener("hashchange", hash);
-    addEventListener("popstate", pop);
     return () => {
       stop = true;
       clearTimeout(timer);
@@ -184,18 +199,17 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       document.removeEventListener("visibilitychange", wake);
       removeEventListener("online", wake);
       removeEventListener("hashchange", hash);
-      removeEventListener("popstate", pop);
     };
   }, [c]);
 
   const s = c.state;
-  const p: Props = { c, s, go, swap, back };
-  const requests = S.live(s.contacts).filter(([, x]) => x.status === "incoming").length;
-  const mail = S.friends(s).reduce((n, [f]) => n + S.unread(s, f), 0);
+  const p: Props = { c, s, go, swap, back, visit };
+  const moves = newsCount(s);
+  const mail = friends(s).reduce((n, [f]) => n + S.unread(s, f), 0);
   const groups = S.live(s.groups).reduce((n, [g, x]) => n + todo(s, g, x), 0);
   const orders = waitingOrders(s);
   // Sekmede ve ana ekran simgesinde yalnızca sayı görünür, ne olduğu değil.
-  const news = mail + requests + groups + orders;
+  const news = mail + moves + groups + orders;
   useEffect(() => {
     document.title = news ? `(${news}) Perde` : "Perde";
     void (news ? navigator.setAppBadge?.(news) : navigator.clearAppBadge?.())?.catch(() => {});
@@ -207,23 +221,30 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
   // Arka plan kullanan üye, gruba girince grubun kapağını görür; düz zemin seçen düz kalır.
   const room = tab === "groups" && s.look.wall ? S.get(s.groups, id?.split(".").pop() ?? "") : undefined;
   const look = room ? { ...s.look, wall: room.cover, photo: room.photo } : s.look;
+  const mine = tab === "people" || (tab === "profile" && (!id || id === "edit" || id === "seen"));
   const item = (t: Tab, icon: Parameters<typeof Icon>[0]["name"], label: string, n = 0) => (
-    <button type="button" class={t === "settings" ? "desk-only" : ""} aria-current={tab === t || (t === "chats" && tab === "people") ? "page" : undefined} onClick={() => go(t)}>
-      <Icon name={icon} />
+    <button
+      type="button" class={t === "news" || t === "wallet" || t === "settings" ? "desk-only" : ""}
+      aria-current={(t === "profile" ? mine : tab === t) ? "page" : undefined} onClick={() => go(t)}
+    >
+      {t === "profile" ? <Avatar id={c.keys.id} name={s.me.name} size={24} /> : <Icon name={icon} />}
       <span>{label}</span>
       {n > 0 && <span class="badge" aria-label={`${n} yeni`}>{n}</span>}
     </button>
   );
   return (
-    <OpenSettings.Provider value={() => go("settings")}>
+    <Media.Provider value={media}>
+    <OpenNews.Provider value={{ n: moves, open: () => go("news") }}>
     <div class={`shell ${s.look.wall ? "walled" : ""}`}>
-      <Wall key={look.wall} c={c} look={look} />
+      <Wall key={look.wall} look={look} />
       <nav aria-label="Bölümler">
         <p class="wordmark">Perde</p>
         {item("feed", "home", "Akış")}
+        {item("news", "bell", "Hareketler", moves)}
         {item("groups", "group", "Gruplar", groups)}
         {item("jobs", "work", "İşler", orders)}
-        {item("chats", "chat", "Mesajlar", mail + requests)}
+        {item("chats", "chat", "Mesajlar", mail)}
+        {item("profile", "people", "Profil")}
         {item("wallet", "wallet", "Cüzdan")}
         {item("settings", "gear", "Ayarlar")}
       </nav>
@@ -234,13 +255,17 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
           {tab === "groups" && <GroupsTab {...p} id={id} />}
           {tab === "jobs" && <JobsTab {...p} id={id} />}
           {tab === "chats" && (id ? <Chat {...p} peer={id} /> : <Chats {...p} />)}
-          {tab === "people" && <People {...p} />}
-          {tab === "wallet" && <WalletView c={c} />}
+          {tab === "news" && <NewsPage {...p} />}
+          {tab === "profile" && <ProfileTab {...p} id={id} />}
+          {tab === "post" && <PostPage {...p} id={id!} />}
+          {tab === "people" && <People {...p} id={id} />}
+          {tab === "wallet" && <WalletView {...p} />}
           {tab === "settings" && <Settings {...p} id={id} lock={lock} />}
         </Safe>
       </main>
     </div>
-    </OpenSettings.Provider>
+    </OpenNews.Provider>
+    </Media.Provider>
   );
 }
 

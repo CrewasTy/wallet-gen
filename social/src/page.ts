@@ -59,7 +59,7 @@ export function buildPage(s: State, k: Keys): { text: string; talks: TalkRow[] }
   const own = live(s.posts).filter(([, p]) => p.mine && p.tk).sort((a, b) => b[1].ts - a[1].ts);
   const body = {
     page: b64(k.page.publicKey), from: k.id, open: privacy.open, card: privacy.open ? myDoor(s, k) : undefined, name: s.me.name, bio: face.bio,
-    cover: face.cover, back: imageFrom(face.back), photo: imageFrom(face.photo), fans: crowd(fans(s), privacy.fans), follows: crowd(follows(s), privacy.follows),
+    cover: face.cover, back: face.cover === "photo" ? imageFrom(face.back) : undefined, photo: imageFrom(face.photo), fans: crowd(fans(s), privacy.fans), follows: crowd(follows(s), privacy.follows),
   };
   const head = JSON.stringify(body).slice(0, -1);
   const posts: string[] = [];

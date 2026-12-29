@@ -2,6 +2,8 @@ import { useState } from "preact/hooks";
 import type { Client, Ticket } from "../client";
 import { changeDevice, clearPanic, lockWithPassword, openDevice, setPanic } from "../crypto";
 import { exportData } from "../export";
+import { unblock } from "../follow";
+import type { Show } from "../page";
 import * as S from "../state";
 import { hasWallet, openWallet, relockWallet } from "../wallet";
 import { AlertsPage } from "./alerts";
@@ -10,6 +12,7 @@ import { PasswordField, deviceKey, saveDevice, walletWarning, wipeDevice } from 
 import { InstallPage, isInstalled } from "./install";
 import { LookPage } from "./look";
 import { Notice, useConfig } from "./notice";
+import { Visibility } from "./profile";
 import { ReportPage } from "./report";
 import { Avatar, Confirm, Days, ErrorLine, Icon, Modal, Page, PhoneSteps, useTask } from "./ui";
 
@@ -17,11 +20,11 @@ export type Sub = Props & { onBack: () => void; lock: () => void };
 
 const PAGES = [
   ["look", "drop", "Görünüm", "Arka plan ve tema", LookPage],
-  ["privacy", "eye", "Gizlilik", "Seni kim bulur, neyi görür, ne zaman silinir", PrivacyPage],
+  ["privacy", "eye", "Gizlilik", "Profilini kim görür, seni kim bulur, ne zaman silinir", PrivacyPage],
   ["alerts", "bell", "Bildirimler", "Uygulama kapalıyken haber ver", AlertsPage],
   ["security", "key", "Giriş ve kilit", "Telefon, cüzdan, parola, panik parolası", SecurityPage],
   ["report", "check", "Gizlilik raporu", "Sunucunun hakkında bildiği her şey", ReportPage],
-  ["account", "people", "Hesap", "Adın, verilerin, hesabı silme", AccountPage],
+  ["account", "people", "Hesap", "Verilerini indir, hesabını sil", AccountPage],
   ["install", "phone", "Telefonuna kur", "Ana ekrandan uygulama gibi aç", InstallPage],
   ["notice", "info", "Kurallar ve gizlilik", "Ne yasak, ne tutulur, sunucuyu kim işletiyor", NoticePage],
 ] as const;
@@ -36,8 +39,11 @@ export function Settings(p: Props & { id?: string; lock: () => void }) {
   if (Open) return <Open {...p} onBack={() => back("settings")} />;
   return (
     <>
-      <Page title="Ayarlar" leave={() => back("feed")} />
+      <Page title="Ayarlar" leave={() => back("profile")} />
       <section class="list">
+        <button type="button" class="person phone-only" onClick={() => go("wallet")}>
+          <Icon name="wallet" /><span class="grow"><strong>Cüzdan</strong><small>Bakiyen, adreslerin, gönder ve al</small></span><Icon name="next" />
+        </button>
         {PAGES.filter(([key]) => key !== "install" || !isInstalled()).map(([key, icon, title, hint]) => (
           <button type="button" class="person" key={key} onClick={() => go("settings", key)}>
             <Icon name={icon} />
@@ -53,13 +59,23 @@ export function Settings(p: Props & { id?: string; lock: () => void }) {
 
 /* ---------- Gizlilik ---------- */
 
+const SHOWS: [Show, string][] = [["all", "Profilimi gören herkes"], ["count", "Yalnızca sayısı görünsün"], ["me", "Yalnızca ben"]];
+
 function PrivacyPage({ c, s, onBack }: Sub) {
   const t = useTask();
   const save = (patch: Parameters<Client["setPrivacy"]>[0]) => void t.run(() => c.setPrivacy(patch));
-  const toggle = (key: "findable" | "showPhone" | "lastSeen" | "readReceipts" | "requests", label: string, hint: string) => (
+  const toggle = (key: "findable" | "showPhone" | "lastSeen" | "readReceipts" | "requests" | "listed" | "reshare" | "comments", label: string, hint: string) => (
     <label class="setting">
       <input type="checkbox" checked={s.privacy[key]} disabled={t.busy || (!s.me.phone && (key === "findable" || key === "showPhone"))} onChange={(e) => save({ [key]: e.currentTarget.checked })} />
       <span>{label}<small>{hint}</small></span>
+    </label>
+  );
+  const crowd = (key: "fans" | "follows", label: string) => (
+    <label>
+      {label}
+      <select value={s.privacy[key]} disabled={t.busy} onChange={(e) => save({ [key]: e.currentTarget.value })}>
+        {SHOWS.map(([v, text]) => <option key={v} value={v}>{text}</option>)}
+      </select>
     </label>
   );
   const blocked = S.live(s.blocked);
@@ -68,10 +84,21 @@ function PrivacyPage({ c, s, onBack }: Sub) {
       <Page title="Gizlilik" onBack={onBack} />
       <ErrorLine text={t.error} />
       <section class="panel">
+        <Visibility c={c} s={s} />
+        <div class="pair">
+          {crowd("fans", "Takipçi listem")}
+          {crowd("follows", "Takip ettiklerim")}
+        </div>
+        <p class="meta">Listede yalnızca buna izin verenlerin adı yazar, gerisi sayı olarak görünür.</p>
+        {toggle("listed", "Başkalarının listesinde adım görünsün", "Kapalıyken takip ettiklerinin ve takipçilerinin listesinde yalnızca sayıya eklenirsin. Herkese açık profilde adın hep görünür.")}
+        {toggle("comments", "Paylaşımlarıma yorum yapılabilsin", "Kapatınca eski yorumlar durur, yenisi yazılamaz. Tek bir paylaşımı da kapatabilirsin.")}
+        {toggle("reshare", "Paylaşımlarım yeniden paylaşılabilsin", "Yeni paylaşımların için geçerlidir. Açıkken takipçin paylaşımını adınla kendi takipçilerine de gösterebilir.")}
+      </section>
+      <section class="panel">
         <h2>Seni kim bulur, neyi görür</h2>
-        {toggle("findable", "Numaramı bilenler beni bulabilsin", "Kapalıyken seni yalnızca davet bağlantın olanlar ekleyebilir.")}
-        {toggle("showPhone", "Arkadaşlarım numaramı görsün", "Kapatırsan numaran arkadaşlarının uygulamasından kaldırılır.")}
-        {toggle("requests", "Yeni arkadaşlık isteği alayım", "Kapalıyken gelen yeni istekler sana hiç gösterilmez.")}
+        {toggle("findable", "Numaramı bilenler beni bulabilsin", "Kapalıyken seni yalnızca bağlantın olanlar bulabilir.")}
+        {toggle("showPhone", "Arkadaşlarım numaramı görsün", "Arkadaş, birbirini takip eden iki kişidir. Kapatırsan numaran uygulamalarından kaldırılır.")}
+        {!s.privacy.open && toggle("requests", "Yeni takip isteği alayım", "Kapalıyken gelen yeni istekler sana hiç gösterilmez.")}
         {toggle("lastSeen", "Son görülmem paylaşılsın", "Karşılıklıdır. Kapalıyken sen de kimseninkini göremezsin.")}
         {toggle("readReceipts", "Okundu bilgisi gönderilsin", "Karşılıklıdır. Kapalıyken sen de göremezsin.")}
       </section>
@@ -87,10 +114,10 @@ function PrivacyPage({ c, s, onBack }: Sub) {
           <div class="person" key={id}>
             <Avatar id={id} name={b.name} size={32} />
             <strong class="grow">{b.name}</strong>
-            <button type="button" disabled={t.busy} onClick={() => t.run(() => c.mutate((st) => S.unblock(st, id)))}>Engeli kaldır</button>
+            <button type="button" disabled={t.busy} onClick={() => t.run(() => c.mutate((st) => unblock(st, id)))}>Engeli kaldır</button>
           </div>
         ))}
-        <p class="meta">{blocked.length ? "Engeli kaldırınca yeniden arkadaş olmazsınız; birinizin istek göndermesi gerekir." : "Kimseyi engellemedin. Bir kişinin sayfasından ya da paylaşımından engelleyebilirsin."}</p>
+        <p class="meta">{blocked.length ? "Engeli kaldırınca eski takip geri gelmez; yeniden istek göndermek gerekir." : "Kimseyi engellemedin. Bir kişinin profilinden ya da paylaşımından engelleyebilirsin."}</p>
       </section>
     </>
   );
@@ -302,10 +329,8 @@ function LinkWallet({ c, onClose }: { c: Client; onClose: () => void }) {
 
 /* ---------- Hesap ---------- */
 
-function AccountPage({ c, s, lock, onBack }: Sub) {
-  const [name, setName] = useState(s.me.name);
+function AccountPage({ c, s, go, lock, onBack }: Sub) {
   const [ask, setAsk] = useState(false);
-  const t = useTask();
   const download = () => {
     const url = URL.createObjectURL(new Blob([JSON.stringify(exportData(s, c.keys.id), null, 2)], { type: "application/json" }));
     Object.assign(document.createElement("a"), { href: url, download: "perde-verilerim.json" }).click();
@@ -314,23 +339,20 @@ function AccountPage({ c, s, lock, onBack }: Sub) {
   return (
     <>
       <Page title="Hesap" onBack={onBack} />
-      <form class="panel" onSubmit={(e) => {
-        e.preventDefault();
-        void t.run(() => c.mutate((st) => S.rename(st, name)));
-      }}>
-        <label>Adın<input required maxLength={S.MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} /></label>
-        <ErrorLine text={t.error} />
-        <div class="row"><button class="primary" disabled={t.busy || !name.trim() || name.trim() === s.me.name}>Adı kaydet</button></div>
-      </form>
+      <section class="list">
+        <button type="button" class="person" onClick={() => go("profile", "edit")}>
+          <Avatar id={c.keys.id} name={s.me.name} /><span class="grow"><strong>{s.me.name}</strong><small>Adını, fotoğrafını ve yazını profilinden değiştir</small></span><Icon name="next" />
+        </button>
+      </section>
       <section class="panel">
         <h2>Verilerini indir</h2>
-        <p>Paylaşımların, gönderdiğin mesajlar, işlerin, arkadaş ve grup listen tek dosyada. Başkalarının yazdıkları ve fotoğraflar dosyaya girmez.</p>
+        <p>Paylaşımların, yorumların, gönderdiğin mesajlar, işlerin, takip ve grup listen tek dosyada. Başkalarının yazdıkları ve fotoğraflar dosyaya girmez.</p>
         <p class="meta">Dosya şifresizdir. Ortak kullanılan bir cihaza indirme.</p>
         <div class="row"><button type="button" onClick={download}>Dosyayı indir</button></div>
       </section>
       <section class="panel">
         <h2>Hesabı sil</h2>
-        <p>Sunucudaki kasan ve bekleyen mesajların silinir, arkadaşlarının uygulamasından da çıkarılırsın.</p>
+        <p>Profilin, paylaşımların, yorumların, kasan ve bekleyen mesajların sunucudan silinir, takipçilerinin uygulamasından da çıkarılırsın. Beğenilerin isimsiz birer sayı olarak kalır.</p>
         <div class="row"><button type="button" class="danger" onClick={() => setAsk(true)}>Hesabımı sil</button></div>
       </section>
       {ask && (

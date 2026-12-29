@@ -68,7 +68,7 @@ export function AlertsPage({ c, s, go, onBack }: Sub) {
           <svg viewBox="0 0 32 32"><rect width="32" height="32" rx="7" fill="#6b1f3d" /><path d="M6 6h20v2H6zM7 9h8c0 7-2 12-8 16zM25 9h-8c0 7 2 12 8 16z" fill="#fff" /></svg>
           <p><strong>Perde</strong>Seni bekleyen bir şey var.</p>
         </div>
-        <p>Uygulama kapalıyken arkadaşlarından mesaj, yanıt, davet, katılım isteği ya da iş gelirse böyle görünür. Adı ve içeriği yazmaz. Paylaşım ve beğeni için haber vermez.</p>
+        <p>Uygulama kapalıyken arkadaşlarından mesaj, yorum, davet, katılım isteği ya da iş gelirse böyle görünür. Adı ve içeriği yazmaz. Paylaşım, beğeni ve takip isteği için haber vermez.</p>
         {key === "" ? <p class="note">Bu sunucu bildirim göndermiyor.</p>
           : !able() ? (
             <div class="note">

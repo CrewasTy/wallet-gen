@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
+import { isFriend } from "../follow";
 import * as S from "../state";
 import { AlertsOffer } from "./alerts";
 import type { Props } from "./app";
 import { prepareImage } from "./image";
-import { Friend } from "./people";
+import { FollowButton } from "./person";
 import { DraftView, FileInput, OnceButton, Photo, Viewer, useDraft } from "./photo";
 import { Avatar, Back, CopyButton, Days, ErrorLine, Icon, Modal, Page, Rich, ago, useTask } from "./ui";
 
@@ -12,14 +13,16 @@ const summary = (d: S.Dm) => (d.mine ? "Sen: " : "") + (d.text || (d.once ? "Bir
 
 export function Chats(p: Props) {
   const { s, go } = p;
-  const rows = S.friends(s)
-    .map(([id, f]) => ({ id, f, last: S.live(s.dms).filter(([, d]) => d.peer === id).sort((a, b) => b[1].ts - a[1].ts)[0]?.[1], n: S.unread(s, id) }))
-    .sort((a, b) => (b.last?.ts ?? 0) - (a.last?.ts ?? 0));
-  const requests = S.live(s.contacts).filter(([, x]) => x.status === "incoming").length;
+  const last = new Map<string, S.Dm>();
+  for (const [, d] of S.live(s.dms)) if (d.ts > (last.get(d.peer)?.ts ?? 0)) last.set(d.peer, d);
+  // Artık arkadaş olmadıklarınla eski yazışman da durur.
+  const rows = S.live(s.contacts).filter(([id, f]) => isFriend(f) || last.has(id))
+    .map(([id, f]) => ({ id, f, last: last.get(id), n: S.unread(s, id) }))
+    .sort((a, b) => (b.last?.ts ?? 0) - (a.last?.ts ?? 0) || a.f.name.localeCompare(b.f.name, "tr"));
   return (
     <>
       <Page title="Mesajlar">
-        <button type="button" class="push" onClick={() => go("people")}>Kişiler{requests > 0 && <span class="badge" aria-label={`${requests} istek`}>{requests}</span>}</button>
+        <button type="button" class="push" onClick={() => go("people")}>Kişiler</button>
       </Page>
       {rows.length > 0 && <AlertsOffer {...p} />}
       {rows.length > 0 && (
@@ -39,8 +42,8 @@ export function Chats(p: Props) {
       {!rows.length && (
         <div class="empty">
           <h2>Yazışacak kimse yok</h2>
-          <p>Bir arkadaş ekleyince buradan mesajlaşabilirsin.</p>
-          <button type="button" class="primary" onClick={() => go("people")}>Birini davet et</button>
+          <p>Birbirinizi takip ettiğiniz kişilerle burada mesajlaşırsınız. Takip etmeyen kimse sana yazamaz.</p>
+          <button type="button" class="primary" onClick={() => go("people", "add")}>Kişi ekle</button>
         </div>
       )}
     </>
@@ -48,12 +51,11 @@ export function Chats(p: Props) {
 }
 
 export function Chat(p: Props & { peer: string }) {
-  const { c, s, go, back, peer } = p;
+  const { c, s, visit, back, peer } = p;
   const [text, setText] = useState("");
   const [draft, setDraft] = useDraft();
   const [picked, setPicked] = useState<string>();
   const [shown, setShown] = useState("");
-  const [about, setAbout] = useState(false);
   const file = useRef<HTMLInputElement>(null);
   const end = useRef<HTMLDivElement>(null);
   const t = useTask();
@@ -64,10 +66,11 @@ export function Chat(p: Props & { peer: string }) {
   useEffect(() => {
     if (n && !document.hidden) void c.mutate((st) => S.markRead(st, peer)).catch(() => {});
   }, [n]);
-  if (f?.status !== "active")
+  if (!f || (!isFriend(f) && !list.length))
     return (
       <div class="empty">
-        <h2>Bu kişi artık arkadaşın değil</h2>
+        <h2>Bu kişiyle arkadaş değilsiniz</h2>
+        <p>Mesajlaşmak için birbirinizi takip etmeniz gerekir.</p>
         <button type="button" onClick={() => back("chats")}>Mesajlara dön</button>
       </div>
     );
@@ -80,9 +83,10 @@ export function Chat(p: Props & { peer: string }) {
     <div class="chat">
       <header>
         <Back onClick={() => back("chats")} />
-        <button type="button" class="who grow" onClick={() => setAbout(true)}>
+        <Avatar id={peer} name={f.name} size={36} />
+        <button type="button" class="who grow" onClick={() => visit({ id: peer, name: f.name })}>
           <h1>{f.name}</h1>
-          <small>{seen ? `Son görülme ${ago(seen.u)}` : f.verified ? "Kimliği doğrulandı" : "Kimliği doğrulanmadı"}</small>
+          <small>{seen ? `Son görülme ${ago(seen.u)}` : S.get(s.prefs, peer)?.verified ? "Kimliğini doğruladın" : "Profiline bak"}</small>
         </button>
         <Days label="Yeni mesajlar ne kadar kalsın" value={S.dmDaysFor(s, peer)} onChange={(d) => void c.mutate((st) => S.setTtl(st, peer, d)).catch(() => {})} />
       </header>
@@ -90,7 +94,7 @@ export function Chat(p: Props & { peer: string }) {
         {!list.length && <p class="bubble meta">Yazdıklarını yalnızca {f.name} okuyabilir.</p>}
         {list.map(([id, d]) => (
           <div key={id} class={`bubble ${d.mine ? "mine" : ""}`}>
-            {d.once ? <Once c={c} id={id} d={d} onShow={setShown} /> : d.img && <Photo c={c} img={d.img} />}
+            {d.once ? <Once c={c} id={id} d={d} onShow={setShown} /> : d.img && <Photo img={d.img} />}
             {d.text && <Rich text={d.text} />}
             <button type="button" class="stamp" aria-label="Mesaj seçenekleri" onClick={() => setPicked(id)}>
               {ago(d.ts)}{waiting.has(id) && " · gönderiliyor"}{d.mine && d.ts <= readTs && " · okundu"}
@@ -100,7 +104,9 @@ export function Chat(p: Props & { peer: string }) {
         <div ref={end} />
       </div>
       <ErrorLine text={t.error} />
-      <form
+      {!isFriend(f) ? (
+        <div class="note row"><span class="grow">Yazışmak için birbirinizi takip etmeniz gerekir.</span>{!f.follow && <FollowButton c={c} s={s} id={peer} name={f.name} />}</div>
+      ) : <form
         class="inline"
         onSubmit={(e) => {
           e.preventDefault();
@@ -113,12 +119,11 @@ export function Chat(p: Props & { peer: string }) {
         <button type="button" class="round" aria-label="Fotoğraf gönder" onClick={() => file.current?.click()}><Icon name="image" /></button>
         <input aria-label="Mesaj" placeholder="Mesaj yaz" autocomplete="off" maxLength={S.MAX_TEXT} value={text} onInput={(e) => setText(e.currentTarget.value)} />
         <button class="primary" disabled={!text.trim() || t.busy}>Gönder</button>
-      </form>
+      </form>}
       <FileInput input={file} onFile={(x) => void t.run(async () => setDraft(await prepareImage(x)))} />
       {draft && <SendPhoto {...p} draft={draft} setDraft={setDraft} />}
       {chosen && <Options c={c} id={picked} d={chosen} name={f.name} onClose={() => setPicked(undefined)} />}
       {shown && <Viewer url={shown} title="Bir kez açılan fotoğraf" note="Kapatınca bir daha açılamaz." onClose={closeShown} />}
-      {about && <Friend {...p} id={peer} onClose={() => setAbout(false)} />}
     </div>
   );
 }

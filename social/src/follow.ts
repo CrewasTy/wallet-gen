@@ -13,7 +13,7 @@ export const MAX_FANS = 1000;
 /** Onay bekleyen istek en çok bu kadar birikir. */
 const MAX_REQUESTS = 200;
 
-export const isFriend = (c?: Contact): c is Contact => c?.follow === "on" && c.fan === "on";
+export const isFriend = (c?: Contact): c is Contact & { follow: "on"; fan: "on" } => c?.follow === "on" && c.fan === "on";
 export const friends = (s: State) => live(s.contacts).filter(([, c]) => isFriend(c));
 /** Bizi takip edenler. */
 export const fans = (s: State) => live(s.contacts).filter(([, c]) => c.fan === "on");
@@ -22,9 +22,12 @@ export const follows = (s: State) => live(s.contacts).filter(([, c]) => c.follow
 /** Onayımızı bekleyenler. */
 export const asking = (s: State) => live(s.contacts).filter(([, c]) => c.fan === "asked");
 
-/** Aynı adı kullanan başka bir tanıdık varsa döner; taklit hesaplara karşı uyarmak için. */
-export const namesake = (s: State, id: string, name: string) =>
-  live(s.contacts).find(([x, c]) => x !== id && (c.follow === "on" || c.fan === "on") && plainName(c.name) === plainName(name))?.[1];
+/** Takip etmediğimiz biri tanıdığımızın adını kullanıyorsa o tanıdık; taklit hesaplara karşı uyarmak için. Takipçilerimizi yalnızca takip ettiklerimizle karşılaştırırız. */
+export function namesake(s: State, id: string, name: string): Contact | undefined {
+  const own = get(s.contacts, id);
+  if (own?.follow === "on") return undefined;
+  return live(s.contacts).find(([x, c]) => x !== id && (c.follow === "on" || (c.fan === "on" && own?.fan !== "on")) && plainName(c.name) === plainName(name))?.[1];
+}
 
 /** Kaydı değiştirir. İki cihaz birleşirken her yön kendi zamanıyla karşılaştırılır (bkz. state.ts `mergeContact`). */
 function put(s: State, id: string, patch: Partial<Contact>, now = tick()): Contact {

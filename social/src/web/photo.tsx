@@ -6,6 +6,7 @@ import { ebruOf } from "../look";
 import type { ImageRef } from "../state";
 import { Ebru } from "./ebru";
 import { type Draft, type Veil, prepareImage } from "./image";
+import { toUrl, useImage, useNear } from "./media";
 import { ErrorLine, Icon, Modal, useTask } from "./ui";
 
 /** Seçilen fotoğraf; değişince ve bileşen kapanınca bellekten bırakılır. */
@@ -110,54 +111,18 @@ function VeilEditor({ draft, onDone, onClose }: { draft: Draft; onDone: (d: Draf
   );
 }
 
-const toUrl = (b: Uint8Array) => URL.createObjectURL(new Blob([b as BlobPart], { type: "image/jpeg" }));
-
-/** Açılmış görseller, sayfa değişince yeniden inmesin diye kilitlenene kadar bellekte durur. */
-const KEEP = 60;
-const kept = new WeakMap<Client, Map<string, Promise<Uint8Array>>>();
-function load(c: Client, img: ImageRef) {
-  if (!kept.has(c)) kept.set(c, new Map());
-  const all = kept.get(c)!;
-  const bytes = all.get(img.id) ?? c.fetchImage(img);
-  bytes.catch(() => all.delete(img.id));
-  // Son kullanılan sona geçer, en eskisi bırakılır.
-  all.delete(img.id);
-  all.set(img.id, bytes);
-  if (all.size > KEEP) all.delete(all.keys().next().value!);
-  return bytes;
-}
-
-/** Şifreli görseli indirip açar; bileşen kapanınca adresi bırakır. */
-export function useImage(c: Client, img?: ImageRef) {
-  const [state, set] = useState<{ url: string; failed: boolean }>({ url: "", failed: false });
-  useEffect(() => {
-    if (!img) return;
-    let made = "";
-    let gone = false;
-    set({ url: "", failed: false });
-    load(c, img).then(
-      (b) => gone || set({ url: (made = toUrl(b)), failed: false }),
-      () => gone || set({ url: "", failed: true }),
-    );
-    return () => {
-      gone = true;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [img?.id]);
-  return state;
-}
-
 const Gone = () => <p class="caption meta">Fotoğraf açılamadı ya da artık yok.</p>;
 
 /** Akıştaki kare fotoğraf; dokununca tamamı görünür. */
-export function Picture({ c, img, name }: { c: Client; img: ImageRef; name: string }) {
-  const { url, failed } = useImage(c, img);
+export function Picture({ img, name }: { img: ImageRef; name: string }) {
+  const [ref, near] = useNear<HTMLButtonElement>();
+  const { url, failed } = useImage(img, near);
   const [whole, setWhole] = useState(false);
   if (failed) return <Gone />;
   const cropped = Math.abs(img.w / img.h - 1) > 0.02;
   return (
     <button
-      type="button" class="picture" disabled={!cropped} style={{ aspectRatio: whole ? `${img.w} / ${img.h}` : "1" }}
+      ref={ref} type="button" class="picture" disabled={!cropped} style={{ aspectRatio: whole ? `${img.w} / ${img.h}` : "1" }}
       aria-label={whole ? "Görseli kareye sığdır" : "Görselin tamamını göster"} onClick={() => setWhole(!whole)}
     >
       {url && <img src={url} alt={`${name} tarafından paylaşılan görsel`} />}
@@ -165,10 +130,10 @@ export function Picture({ c, img, name }: { c: Client; img: ImageRef; name: stri
   );
 }
 
-/** Grup kapağı ya da iş görseli: ebru, perde ya da şifreli fotoğraf. Üstündeki yazı her birinde okunur. */
-export function Poster({ c, cover, photo, big = false, children }: { c: Client; cover: string; photo?: ImageRef; big?: boolean; children?: ComponentChildren }) {
+/** Grup ya da profil kapağı, iş görseli: ebru, perde ya da şifreli fotoğraf. Üstündeki yazı her birinde okunur. */
+export function Poster({ cover, photo, big = false, children }: { cover: string; photo?: ImageRef; big?: boolean; children?: ComponentChildren }) {
   const e = ebruOf(cover);
-  const { url } = useImage(c, cover === "photo" ? photo : undefined);
+  const { url } = useImage(cover === "photo" ? photo : undefined);
   return (
     <span class={`poster ${big ? "big" : ""} ${cover === "photo" ? "photo-cover" : ""}`} style={e && { color: e.dye.ink, background: e.dye.colors[0] }}>
       {e ? <Ebru id={cover} /> : cover === "perde" ? <span class="drape" /> : url && <img src={url} alt="" />}
@@ -188,13 +153,14 @@ export function Viewer({ url, title, note, onClose }: { url: string; title: stri
 }
 
 /** Mesajdaki fotoğraf. */
-export function Photo({ c, img }: { c: Client; img: ImageRef }) {
-  const { url, failed } = useImage(c, img);
+export function Photo({ img }: { img: ImageRef }) {
+  const [ref, near] = useNear<HTMLButtonElement>();
+  const { url, failed } = useImage(img, near);
   const [open, setOpen] = useState(false);
   if (failed) return <Gone />;
   return (
     <>
-      <button type="button" class="photo" style={{ aspectRatio: `${img.w} / ${img.h}` }} aria-label="Fotoğrafı büyüt" onClick={() => setOpen(true)}>
+      <button ref={ref} type="button" class="photo" style={{ aspectRatio: `${img.w} / ${img.h}` }} aria-label="Fotoğrafı büyüt" onClick={() => setOpen(true)}>
         {url && <img src={url} alt="Mesajdaki fotoğraf" />}
       </button>
       {open && url && <Viewer url={url} title="Fotoğraf" onClose={() => setOpen(false)} />}

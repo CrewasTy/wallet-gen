@@ -2,7 +2,9 @@ import { type ComponentChildren, createContext } from "preact";
 import { useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { encode } from "uqr";
 import { Client, type Ticket } from "../client";
+import type { ImageRef } from "../state";
 import { splitLinks } from "../text";
+import { Media, useImage, useNear } from "./media";
 
 export const errorText = (e: unknown) =>
   e instanceof TypeError ? "Sunucuya ulaşılamadı. Bağlantını kontrol et." : e instanceof Error ? e.message : String(e);
@@ -36,10 +38,15 @@ export const ErrorLine = ({ text }: { text: string }) => (text ? <p class="error
 /** Kişiye özel sabit renk. */
 export const colorOf = (id: string) => `oklch(0.47 0.09 ${[...id.slice(0, 6)].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) % 360, 7)})`;
 
-export function Avatar({ id, name, size = 40 }: { id: string; name: string; size?: number }) {
+/** Profil fotoğrafı, yoksa adın ilk harfi. `img` null ise bilinen fotoğraf da gösterilmez; `src`: henüz yüklenmemiş seçim. */
+export function Avatar({ id, name, size = 40, img, src }: { id: string; name: string; size?: number; img?: ImageRef | null; src?: string }) {
+  const { face } = useContext(Media);
+  const photo = img === undefined ? face(id) : (img ?? undefined);
+  const [ref, near] = useNear<HTMLSpanElement>(!photo);
+  const { url } = useImage(photo, near);
   return (
-    <span class="avatar" aria-hidden="true" style={{ width: `${size}px`, height: `${size}px`, fontSize: `${size * 0.42}px`, background: colorOf(id) }}>
-      {([...name][0] ?? "?").toLocaleUpperCase("tr")}
+    <span ref={ref} class="avatar" aria-hidden="true" style={{ width: `${size}px`, height: `${size}px`, fontSize: `${size * 0.42}px`, background: colorOf(id) }}>
+      {src || url ? <img src={src || url} alt="" /> : ([...name][0] ?? "?").toLocaleUpperCase("tr")}
     </span>
   );
 }
@@ -102,6 +109,10 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
     </button>
   );
 }
+
+/** Telefonun kendi paylaşma menüsü: bağlantıyı istediği uygulamadan gönderir. */
+export const SendButton = ({ url }: { url: string }) =>
+  "share" in navigator ? <button type="button" class="primary" onClick={() => void navigator.share({ url }).catch(() => {})}><Icon name="share" />Gönder</button> : null;
 
 /** Kullanıcı metni. Bağlantının gerçek adresi hep görünür; açılan siteye nereden gelindiği söylenmez. */
 export const Rich = ({ text }: { text: string }) => (
@@ -271,6 +282,11 @@ const ICONS = {
   pin: "M9 4h6l-.75 5.5L17.5 13h-11l3.25-3.5zM12 13v7",
   phone: "M7.5 3.5h9v17h-9zM11 17.5h2",
   bell: "M12 4a5.5 5.5 0 0 1 5.5 5.5v4.25L19.25 17H4.75l1.75-3.25V9.5A5.5 5.5 0 0 1 12 4zM10 20h4",
+  repeat: "M7 7h9a3 3 0 0 1 3 3v2M17 17H8a3 3 0 0 1-3-3v-2M9.5 4.5 7 7l2.5 2.5M14.5 14.5 17 17l-2.5 2.5",
+  globe: "M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17zM3.75 12h16.5M12 3.5c2.3 2.4 3.4 5.2 3.4 8.5s-1.1 6.1-3.4 8.5c-2.3-2.4-3.4-5.2-3.4-8.5s1.1-6.1 3.4-8.5z",
+  share: "M12 15V4M8 7.75 12 3.75l4 4M6.5 11H5v9h14v-9h-1.5",
+  add: "M10 11.5A3.5 3.5 0 1 0 10 4.5a3.5 3.5 0 0 0 0 7zM3.5 19.5c.3-3.6 2.9-5.5 6.5-5.5s6.2 1.9 6.5 5.5M19 7.5v5M16.5 10h5",
+  close: "M6.5 6.5l11 11M17.5 6.5l-11 11",
   info: "M12 20.5a8.5 8.5 0 1 0 0-17 8.5 8.5 0 0 0 0 17zM12 11v5.25M12 7.75h.01",
 } as const;
 export const Icon = ({ name }: { name: keyof typeof ICONS }) => (
@@ -279,18 +295,22 @@ export const Icon = ({ name }: { name: keyof typeof ICONS }) => (
 export const Back = ({ onClick, phone = false }: { onClick: () => void; phone?: boolean }) => (
   <button type="button" class={`round back ${phone ? "phone-only" : ""}`} aria-label="Geri" onClick={onClick}><Icon name="back" /></button>
 );
-/** Telefonda alt çubuğa sığmayan Ayarlar, ana sayfaların sağ üstünde durur. */
-export const OpenSettings = createContext<(() => void) | undefined>(undefined);
+/** Telefonda alt çubuğa sığmayan Hareketler, ana sayfaların sağ üstünde durur. */
+export const OpenNews = createContext<{ n: number; open: () => void } | undefined>(undefined);
 /** `leave`: menüden açılan ama telefonda menüde olmayan sayfanın çıkışı; geniş ekranda görünmez. */
 export function Page({ title, children, onBack, leave }: { title: string; children?: ComponentChildren; onBack?: () => void; leave?: () => void }) {
-  const settings = useContext(OpenSettings);
+  const news = useContext(OpenNews);
   const out = onBack ?? leave;
   return (
     <header class="page">
       {out && <Back onClick={out} phone={!onBack} />}
       <h1>{title}</h1>
       {children}
-      {!out && settings && <button type="button" class="round gear phone-only" aria-label="Ayarlar" onClick={settings}><Icon name="gear" /></button>}
+      {!out && news && (
+        <button type="button" class="round corner phone-only" aria-label={news.n ? `Hareketler, ${news.n} yeni` : "Hareketler"} onClick={news.open}>
+          <Icon name="bell" />{news.n > 0 && <span class="badge">{news.n}</span>}
+        </button>
+      )}
     </header>
   );
 }

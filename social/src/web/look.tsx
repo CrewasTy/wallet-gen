@@ -1,12 +1,12 @@
 // Arka plan ve tema.
 import { useEffect, useRef } from "preact/hooks";
-import type { Client } from "../client";
 import { DYES, type Look, ebruOf, newEbru } from "../look";
 import * as S from "../state";
 import type { Props } from "./app";
 import { Ebru } from "./ebru";
 import { prepareImage } from "./image";
-import { FileInput, useImage } from "./photo";
+import { useImage } from "./media";
+import { FileInput } from "./photo";
 import { ErrorLine, Icon, Page, Segments, useTask } from "./ui";
 
 const STORE = "perde.theme";
@@ -28,23 +28,23 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", paintBar);
 export const forgetTheme = () => localStorage.removeItem(STORE);
 
 /** Uygulamanın arkasındaki zemin. Üstüne tema renginden bir tül iner; inceliği `level` ile seçilir, zeminin tonuna göre ayarlanır. */
-export function Wall({ c, look }: { c: Client; look: Look }) {
+export function Wall({ look }: { look: Look }) {
   if (!look.wall) return null;
   const tone = look.wall === "photo" ? "any" : (ebruOf(look.wall)?.dye.tone ?? "dark");
   return (
     <div class="wall" data-level={look.level} data-tone={tone} aria-hidden="true">
-      {look.wall === "photo" ? <WallPhoto c={c} look={look} /> : look.wall === "perde" ? <div class="drape" /> : <Ebru id={look.wall} />}
+      {look.wall === "photo" ? <WallPhoto look={look} /> : look.wall === "perde" ? <div class="drape" /> : <Ebru id={look.wall} />}
     </div>
   );
 }
-function WallPhoto({ c, look }: { c: Client; look: Look }) {
-  const { url } = useImage(c, look.photo);
+function WallPhoto({ look }: { look: Look }) {
+  const { url } = useImage(look.photo);
   return url ? <img src={url} alt="" /> : null;
 }
 
 const dyeOf = (wall?: string) => (ebruOf(wall) ? wall!.split(".")[0]! : "");
 
-/** Ebru, perde ya da fotoğraf seçimi; arka planda ve grup kapağında kullanılır. `plain`: düz seçeneği de olsun. */
+/** Ebru, perde ya da fotoğraf seçimi; arka planda, grup ve profil kapağında kullanılır. `plain`: düz seçeneği de olsun. */
 export function WallPicker({ value, plain = false, hasPhoto, busy = false, onPick, onFile }: {
   value: string; plain?: boolean; hasPhoto: boolean; busy?: boolean; onPick: (wall: string) => void; onFile: (f: File) => void;
 }) {
@@ -81,7 +81,7 @@ export function LookPage({ c, s, onBack }: Props & { onBack: () => void }) {
     <>
       <Page title="Görünüm" onBack={onBack} />
       <div class="look-preview" aria-hidden="true">
-        <Wall c={c} look={look} />
+        <Wall look={look} />
         <p class="bubble">Yeni arka planın nasıl duruyor?</p>
         <p class="bubble mine">Tam bana göre.</p>
       </div>
@@ -90,7 +90,7 @@ export function LookPage({ c, s, onBack }: Props & { onBack: () => void }) {
         <WallPicker plain value={look.wall} hasPhoto={!!look.photo} busy={t.busy} onPick={(wall) => set({ wall })} onFile={upload} />
         <ErrorLine text={t.error} />
         {look.wall && <Segments legend="Belirginlik" value={look.level} options={[[1, "Hafif"], [2, "Orta"], [3, "Canlı"]]} onChange={(level) => set({ level })} />}
-        {look.wall === "photo" && <p class="meta">Fotoğrafın cihazında şifrelenir. Sunucu ne olduğunu göremez, arkadaşların da görmez.</p>}
+        {look.wall === "photo" && <p class="meta">Fotoğrafın cihazında şifrelenir. Sunucu ne olduğunu göremez, başkaları da görmez.</p>}
       </section>
       <section class="panel">
         <Segments legend="Tema" value={look.theme} options={[["auto", "Otomatik"], ["light", "Açık"], ["dark", "Koyu"]]} onChange={(theme) => set({ theme })} />

@@ -6,7 +6,7 @@ import {
 import { follows } from "./follow";
 import { applyVerdict, leaveAll, paymentsToCheck } from "./groups";
 import { endOrders, ownJobs, spread } from "./jobs";
-import { type PageData, buildPage, myPage, openPage, pageOf, sealPage } from "./page";
+import { type PageData, type Person, buildPage, myPage, openPage, pageOf, sealPage } from "./page";
 import { type Draft, type Original, type Post, addPost, iLike, takePosts, toggleReact } from "./posts";
 import {
   type ImageRef, type OutItem, type Privacy, type State, announceSeen, apply, bellFor, cardOf, fill, get, live, merge, myDoor, newState, prune, queue, serialize,
@@ -77,9 +77,10 @@ export class Client {
   private paged = "";
   /** Profil sayfamız kuralları çiğnediği için kaldırıldıysa sunucunun bildirdiği. */
   pageError = "";
-  /** Görüntülenen sayfa ve konuşmalar; yalnızca bellekte durur. */
+  /** Görüntülenen sayfalar ve konuşmalar, bağlantı, liste ve yorumlarda karşılaşılan kişiler; yalnızca bellekte durur. */
   readonly pages = new Map<string, PageData>();
   readonly talks = new Map<string, Talk>();
+  readonly met = new Map<string, Person>();
   private boxKeys = new Map<string, Uint8Array>();
   private seenAt = 0;
   private dirty = false;
@@ -207,6 +208,11 @@ export class Client {
 
   async serverView(): Promise<ServerView> {
     return (await this.signed("GET", "/api/me")).json() as Promise<ServerView>;
+  }
+  /** Profil sayfamızın sunucudaki kilitli hâli. Sunucu onun bu hesaba ait olduğunu bilmediği için ayrıca sorulur. */
+  async sealedPage(): Promise<Uint8Array> {
+    const ref = myPage(this.state, this.keys);
+    return new Uint8Array(await (await this.request("GET", `/api/page/${ref.id}`, undefined, { "x-pass": passOf(ref) })).arrayBuffer());
   }
 
   /** Bu cihazın bildirim adresini sunucuya yazar ya da siler. Son cihaz da kapanınca arkadaşlardaki zil kalkar. */
@@ -429,14 +435,24 @@ export class Client {
 
   /* ---------- Profil sayfaları, beğeni ve yorum ---------- */
 
-  /** Kişinin profil sayfası. `ref` yoksa kişinin bize verdiği anahtar kullanılır. */
-  async page(from: string, ref = pageOf(this.state, this.keys, from)): Promise<PageData> {
+  /** Karşılaşılan kişiyi hatırlar; boş gelen alan bilineni silmez. */
+  meet({ id, name, photo, page }: Person) {
+    const old = this.met.get(id);
+    this.met.set(id, { id, name: name || old?.name || "", photo: photo ?? old?.photo, page: page ?? old?.page });
+  }
+  /** Kişinin profil sayfasına nasıl ulaşacağımız; bilmiyorsak undefined. */
+  refOf(id: string): PageRef | undefined {
+    return pageOf(this.state, this.keys, id) ?? this.met.get(id)?.page;
+  }
+
+  async page(from: string, ref = this.refOf(from)): Promise<PageData> {
     if (!ref) throw new ApiError(403, "Bu profil sana kapalı.");
     try {
       const page = await fetchPage(from, ref, this.origin);
       this.pages.set(from, page);
       return page;
     } catch (e) {
+      if (e instanceof ApiError && (e.status === 403 || e.status === 404)) this.pages.delete(from);
       const slot = `hi.${from}`;
       // Takip ettiğimiz birinin sayfası açılmıyorsa anahtarını kaçırmış olabiliriz; iki günde bir sorarız.
       if (e instanceof ApiError && e.status === 403 && get(this.state.contacts, from)?.follow === "on" && !this.state.outbox[slot])
@@ -476,11 +492,15 @@ export class Client {
     this.onChange();
   }
 
+  /** Beğendik mi. Yorum kutusu inmişse sunucudaki işaretimize, yoksa kendi kaydımıza bakılır. */
+  liked(id: string): boolean {
+    return this.talks.get(id)?.liked ?? iLike(this.state, this.keys, id);
+  }
+
   /** Beğenir ya da geri alır. `card`: tanımadığımız sahibinin açık profilindeki kartı. */
   async like(id: string, p: Post, ref: PageRef, card?: Card) {
-    const known = !!get(this.state.posts, id);
     const old = this.talks.get(id);
-    const on = !(known ? iLike(this.state, this.keys, id) : old?.liked);
+    const on = !this.liked(id);
     if (old) this.keep(id, { ...old, liked: on, likes: Math.max(0, old.likes + (on ? 1 : -1)) });
     const mark = markOf(this.keys, "like", id);
     try {
@@ -490,7 +510,7 @@ export class Client {
       throw e;
     }
     await this.mutate((s, k) => {
-      if (known && iLike(s, k, id) !== on) toggleReact(s, k, id);
+      if (get(s.posts, id) && iLike(s, k, id) !== on) toggleReact(s, k, id);
       const to = p.mine ? undefined : (cardOf(s, p.from) ?? card);
       if (to) tellLike(s, to, id, on);
     });
