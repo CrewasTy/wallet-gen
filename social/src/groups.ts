@@ -337,7 +337,7 @@ export function applyGroup(s: State, k: Keys, m: Message, now: number): boolean 
       const img = imageFrom(b.img);
       if (Object.hasOwn(s.posts, m.id) || (!text && !img) || !validExp(b.exp, now) || (g.solo && from !== g.owner)) return true;
       // Sonradan katılana gönderilen sabit paylaşım ilk günkü tarihiyle durur.
-      s.posts[m.id] = { u: now, from, ts: typeof b.at === "number" ? Math.min(b.at, ts) : ts, text, img, bg: bgFrom(b.bg), exp: b.exp, group: gid };
+      s.posts[m.id] = { u: now, from, ts: typeof b.at === "number" ? Math.max(0, Math.min(b.at, ts)) : ts, text, img, bg: bgFrom(b.bg), exp: b.exp, group: gid };
     } else if (m.t === "delete") {
       // Grubun sahibi kurallara uymayan paylaşımı da kaldırabilir.
       if (target!.from === from || get(s.groups, gid)?.owner === from) tomb(s.posts, about, now);

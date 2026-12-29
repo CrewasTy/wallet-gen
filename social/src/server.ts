@@ -582,6 +582,7 @@ if (import.meta.main) {
       ? (to: string, text: string) => console.log(`[geliştirme SMS'i] ${to}: ${text}`)
       : undefined;
   if (!sendSms) console.warn("Uyarı: SMS ayarlı değil, telefonla kayıt kapalı; yalnızca kelimelerle hesap açılabilir. SMS_WEBHOOK_URL ver ya da denemek için `bun dev` kullan.");
+  if (!contactUrl(process.env.OPERATOR_CONTACT ?? "")) console.warn("Uyarı: OPERATOR_CONTACT e-posta ya da https adresi değil, bildirimler kapalı.");
   const s = await startServer({
     port: Number(process.env.PORT ?? 3000),
     hostname: process.env.HOST ?? "127.0.0.1",

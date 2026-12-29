@@ -145,7 +145,7 @@ legend:has(+ .segments) { margin-bottom: 0.375rem; }
 .person > .icon-next { width: 1.25rem; height: 1.25rem; color: var(--soft); }
 .person > .icon-alert { color: var(--danger); }
 .person[aria-pressed="true"] { background: var(--tint); }
-.panel > .person, .dialog-body .person { padding-inline: 0; }
+.panel > .person, .report > .person, .dialog-body .person { padding-inline: 0; }
 .sum { max-width: 50%; text-align: right; font-weight: 550; overflow-wrap: anywhere; }
 .avatar { flex: none; display: grid; place-items: center; border-radius: 50%; color: #fff; font-weight: 650; line-height: 1; }
 .coin { width: 2.5rem; height: 2.5rem; font-size: 0.75rem; letter-spacing: -0.02em; }

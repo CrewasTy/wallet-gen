@@ -297,12 +297,12 @@ export function setBell(s: State, on: boolean) {
 }
 export const skipBell = (s: State) => void (s.bell = { ...s.bell, u: tick(), asked: true });
 
-/** Zili çalacak kadar kişisel bir şeyse alıcının zil anahtarı: mesaj, yanıt, davet, iş. Paylaşım ve beğeni çalmaz. */
+/** Zili çalacak kadar kişisel bir şeyse alıcının zil anahtarı: mesaj, yanıt, davet, katılım isteği, iş. Paylaşım ve beğeni çalmaz. */
 export function bellFor(s: State, { card, msg }: OutItem): string | undefined {
   const c = get(s.contacts, card.sign);
   if (c?.status !== "active") return;
   const post = msg.t === "reply" ? get(s.posts, (msg.b as { post: string }).post) : undefined;
-  return ["dm", "ginvite", "jask", "jstep"].includes(msg.t) || (post && (!post.group || post.from === card.sign)) ? c.bell : undefined;
+  return ["dm", "ginvite", "gjoin", "gpay", "jask", "jstep"].includes(msg.t) || (post && (!post.group || post.from === card.sign)) ? c.bell : undefined;
 }
 
 export const clean = (v: unknown, max: number) => (typeof v === "string" ? v.trim().slice(0, max) : "");

@@ -1,5 +1,5 @@
 import { render } from "preact";
-import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useErrorBoundary, useLayoutEffect, useRef, useState } from "preact/hooks";
 import type { Client } from "../client";
 import { waitingOrders } from "../jobs";
 import * as S from "../state";
@@ -66,6 +66,19 @@ function App({ initial = null }: { initial?: Client | null }) {
       {client ? <Home key={client.keys.id} c={client} lock={lock} /> : <Gate onOpen={setClient} />}
       {client && <div class={`drape cover ${covered ? "down" : ""}`} aria-hidden="true" />}
     </>
+  );
+}
+
+/** Beklenmedik bir hata bütün uygulamayı değil, yalnızca açık sayfayı kapatsın. */
+function Safe({ children, leave }: { children: preact.ComponentChildren; leave: () => void }) {
+  const [error, reset] = useErrorBoundary();
+  if (!error) return <>{children}</>;
+  return (
+    <div class="empty">
+      <h2>Bu sayfa açılamadı</h2>
+      <p>Bir şey ters gitti. Kayıtların yerinde duruyor.</p>
+      <button type="button" class="primary" onClick={() => (leave(), reset())}>Başka sayfaya geç</button>
+    </div>
   );
 }
 
@@ -213,13 +226,15 @@ function Home({ c, lock }: { c: Client; lock: () => void }) {
       </nav>
       <main>
         {!online && <p class="note" role="status">Sunucuya ulaşılamıyor. Bağlantı gelince kaldığı yerden devam eder.</p>}
-        {tab === "feed" && <Feed {...p} />}
-        {tab === "groups" && <GroupsTab key={id} {...p} id={id} />}
-        {tab === "jobs" && <JobsTab key={id} {...p} id={id} />}
-        {tab === "chats" && (id ? <Chat key={id} {...p} peer={id} /> : <Chats {...p} />)}
-        {tab === "people" && <People {...p} />}
-        {tab === "wallet" && <WalletView c={c} />}
-        {tab === "settings" && <Settings key={id} {...p} id={id} lock={lock} />}
+        <Safe key={`${tab}.${id}`} leave={() => go(tab === "feed" ? "chats" : "feed")}>
+          {tab === "feed" && <Feed {...p} />}
+          {tab === "groups" && <GroupsTab {...p} id={id} />}
+          {tab === "jobs" && <JobsTab {...p} id={id} />}
+          {tab === "chats" && (id ? <Chat {...p} peer={id} /> : <Chats {...p} />)}
+          {tab === "people" && <People {...p} />}
+          {tab === "wallet" && <WalletView c={c} />}
+          {tab === "settings" && <Settings {...p} id={id} lock={lock} />}
+        </Safe>
       </main>
     </div>
     </OpenSettings.Provider>

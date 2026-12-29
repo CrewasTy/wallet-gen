@@ -146,11 +146,13 @@ test("uydurma referans, çalınmış iş kimliği ve yetkisiz adım kabul edilme
 
   const send = (from: Client, to: Client, t: string, b: unknown) => from.mutate((s) => S.queue(s, S.cardOf(s, to.keys.id)!, t, b));
   const at = Date.now();
-  const sign = (c: Client, seller: string, text: string) => b64(signDetached(utf8(["perde-referans-v1", seller, at, "Logo", text].join("\n")), c.keys.sign.secretKey));
+  const sign = (c: Client, seller: string, text: string) => b64(signDetached(utf8(JSON.stringify(["perde-referans-v1", seller, at, "Logo", text])), c.keys.sign.secretKey));
   const own = { by: ada.keys.id, at, title: "Logo", text: "Harika", sig: sign(ada, ada.keys.id, "Harika") };
   const edited = { by: cem.keys.id, at, title: "Logo", text: "Harika", sig: sign(cem, ada.keys.id, "Fena") };
   const good = { by: cem.keys.id, at, title: "Logo", text: "Harika", sig: sign(cem, ada.keys.id, "Harika") };
-  await send(ada, bora, "job", { j: job, rev: 9, ...DRAFT, refs: [own, edited, good] });
+  // Yorumun kötü ilk satırı başlığa kaydırılamaz
+  const shifted = { by: cem.keys.id, at, title: "Logo\nGeç geldi.", text: "Ama güzel.", sig: sign(cem, ada.keys.id, "Geç geldi.\nAma güzel.") };
+  await send(ada, bora, "job", { j: job, rev: 9, ...DRAFT, refs: [own, edited, shifted, good] });
   await settle(ada, bora);
   expect(bora.state.jobs[job]!.refs).toEqual([good]);
 
@@ -163,6 +165,11 @@ test("uydurma referans, çalınmış iş kimliği ve yetkisiz adım kabul edilme
   await settle(cem, bora, ada);
   expect(ada.state.jobs[job]!.title).toBe("Logo tasarımı");
   expect(J.dealOf(ada.state, o).steps).toHaveLength(1);
+
+  // Olmayan bir tarih karşı tarafın sayfasını bozamaz
+  await send(ada, bora, "jstep", { o, t: "offer", terms: { work: "Logo", price: "1", due: "9999-99-99" } });
+  await settle(ada, bora);
+  expect(J.dealOf(bora.state, o).offer![1].terms!.due).toBe("");
 });
 
 test("arkadaş olmayan grup üyesiyle iş, grup bitse de tamamlanır", async () => {

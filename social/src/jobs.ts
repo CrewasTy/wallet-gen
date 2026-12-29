@@ -95,7 +95,7 @@ export const canSee = (s: State, j: Job) =>
 export const ownJobs = (s: State) => live(s.jobs).filter(([, j]) => j.sent).sort((a, b) => b[1].ts - a[1].ts);
 export const shelf = (s: State) => live(s.jobs).filter(([, j]) => !j.sent && canSee(s, j)).sort((a, b) => b[1].ts - a[1].ts);
 
-const refText = (seller: string, r: Pick<Ref, "at" | "title" | "text">) => utf8(["perde-referans-v1", seller, r.at, r.title, r.text].join("\n"));
+const refText = (seller: string, r: Pick<Ref, "at" | "title" | "text">) => utf8(JSON.stringify(["perde-referans-v1", seller, r.at, r.title, r.text]));
 function refFrom(v: any, seller: string, by = v?.by): Ref | undefined {
   try {
     const r: Ref = { by, at: Number(v.at), title: clean(v.title, MAX_TITLE), text: clean(v.text, MAX_WORK), sig: v.sig };
@@ -278,7 +278,7 @@ function termsFrom(v: any): Terms | undefined {
   if (!work || !price) return undefined;
   return {
     work, price, how: clean(v.how, 200),
-    due: /^\d{4}-\d{2}-\d{2}$/.test(v.due) ? v.due : "",
+    due: /^\d{4}-\d{2}-\d{2}$/.test(v.due) && !Number.isNaN(Date.parse(v.due)) ? v.due : "",
     plan: v.plan === "half" || v.plan === "before" ? v.plan : "after",
     fixes: Number.isInteger(v.fixes) && v.fixes >= 0 && v.fixes <= 9 ? v.fixes : 0,
   };

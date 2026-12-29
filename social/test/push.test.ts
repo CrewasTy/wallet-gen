@@ -2,7 +2,7 @@
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import { contactUrl } from "../src/config";
 import { fromUtf8, unb64, utf8 } from "../src/crypto";
-import { createGroup, inviteToGroup } from "../src/groups";
+import { askToJoin, createGroup, decodeGroupLink, groupLink, inviteToGroup } from "../src/groups";
 import { isPushService } from "../src/push";
 import * as S from "../src/state";
 import { settle, world } from "./world";
@@ -79,7 +79,7 @@ test("uygulamaya bakan kişiye bildirim gitmez; arka planda duran cihaz engellem
   expect(rings).toHaveLength(1);
 });
 
-test("yalnızca kişisel şeyler: paylaşım ve beğeni çalmaz, yanıt ve davet çalar", async () => {
+test("yalnızca kişisel şeyler: paylaşım ve beğeni çalmaz; yanıt, davet ve katılım isteği çalar", async () => {
   const { a, b } = await pair();
   const own = await b.mutate((s, k) => S.addPost(s, k, { text: "B'nin paylaşımı", days: 7 }));
   await settle(b, a);
@@ -93,11 +93,19 @@ test("yalnızca kişisel şeyler: paylaşım ve beğeni çalmaz, yanıt ve davet
   await wait();
   expect(rings).toHaveLength(1);
   await b.sync();
-  const group = await a.mutate((s, k) => createGroup(s, k, { name: "Grup", about: "", rule: { kind: "invite" } } as never));
-  await a.mutate((s, k) => inviteToGroup(s, k, group as string, b.keys.id));
+  const group = (c: typeof a) => c.mutate((s, k) => createGroup(s, k, { name: "Grup", about: "", rule: { kind: "invite" } }));
+  const theirs = await group(a);
+  await a.mutate((s, k) => inviteToGroup(s, k, theirs, b.keys.id));
   await a.flush();
   await wait();
   expect(rings).toHaveLength(2);
+  await b.sync();
+  const mine = await group(b);
+  const link = groupLink(b.state, b.keys, mine);
+  await a.mutate((s, k) => askToJoin(s, k, decodeGroupLink(link)));
+  await a.flush();
+  await wait();
+  expect(rings).toHaveLength(3);
 });
 
 test("çıkarılan arkadaş çaldıramaz; kapatınca adres silinir ve arkadaşlardaki zil kalkar", async () => {
