@@ -1,7 +1,9 @@
 // Kurulumsuz önizleme: üç örnek arkadaş, bellek içi sunucu ve gerçek uygulama arayüzü.
+import { entropyToMnemonic } from "@scure/bip39";
+import { wordlist } from "@scure/bip39/wordlists/english.js";
 import { render } from "preact";
 import { Client } from "../src/client";
-import { createPhrase, deviceBox, lockWithPassword } from "../src/crypto";
+import { createPhrase, deviceBox, lockWithPassword, sha256, utf8 } from "../src/crypto";
 import * as G from "../src/groups";
 import * as J from "../src/jobs";
 import * as S from "../src/state";
@@ -9,7 +11,7 @@ import { addressesOf, storeWallet } from "../src/wallet";
 import { start } from "../src/web/app";
 import { saveDevice } from "../src/web/gate";
 import { isMined } from "./nodes";
-import { demoFetch } from "./server";
+import { demoFetch, remember } from "./server";
 
 const PASSWORD = "perde-demo";
 const PHONE = "+90 555 000 00 00";
@@ -28,8 +30,11 @@ const realNow = Date.now.bind(Date);
 /** Örnek içeriği geçmişte yazılmış gibi gösterir; olaylar eskiden yeniye işlenir. */
 const at = (minutesAgo: number) => (Date.now = () => realNow() - minutesAgo * 60_000);
 
+/** Örnek hesap her açılışta aynı kimlikle kurulur; ona bağlanan cüzdan yenileyince de aynı hesabı açar. */
+const ME = entropyToMnemonic(sha256(utf8("Perde önizlemesi")).slice(0, 20), wordlist);
+
 async function person(name: string, phone?: string) {
-  const phrase = createPhrase(15);
+  const phrase = phone ? ME : createPhrase(15);
   const [ticket, backup] = phone ? [await Client.confirmCode(phone, "123456"), await lockWithPassword(phrase, PASSWORD)] : [null, ""];
   const c = await Client.create(phrase, name, ticket, backup, { lastSeen: true, readReceipts: true });
   c.jitter = 0;
@@ -340,7 +345,14 @@ function liven(friends: Client[]) {
   void loop();
 }
 
+// Yeni sürüm yayımlanınca açık sayfa yeniden yüklenir; örnek hesapta gezen orada kalsın.
+let touring = false;
+const hot = (window as { claude?: { hot?: { snapshot(f: () => unknown): void; ready(f: (d: { touring?: boolean }) => void): void } } }).claude?.hot;
+hot?.snapshot(() => ({ touring }));
+const before = new Promise<{ touring?: boolean }>((r) => (hot ? hot.ready(r) : r({})));
+
 const { me, friends } = await seed();
+const kept = await remember();
 const box = await lockWithPassword(me.phrase, PASSWORD);
 const root = document.getElementById("app")!;
 root.replaceChildren();
@@ -348,6 +360,13 @@ start();
 const enter = document.getElementById("demo-enter") as HTMLButtonElement;
 const note = document.querySelector<HTMLElement>(".demo-note")!;
 new ResizeObserver(() => document.documentElement.style.setProperty("--above", `${note.offsetHeight}px`)).observe(note);
+if (kept) document.getElementById("demo-fate")!.textContent = "Örnekler uydurmadır, yenileyince sıfırlanır. Kendi açtığın hesap bu tarayıcıda kalır.";
+// Bir hesap açıkken notun yalnızca giriş bilgisi kalır.
+new MutationObserver(() => {
+  const inside = !!root.querySelector(".shell");
+  note.classList.toggle("in", inside);
+  touring &&= inside;
+}).observe(root, { childList: true });
 enter.disabled = false;
 enter.onclick = async () => {
   enter.disabled = true;
@@ -355,7 +374,8 @@ enter.onclick = async () => {
   await storeWallet(createPhrase(15), PASSWORD, me.keys.vault);
   render(null, root);
   start(me);
+  touring = true;
   enter.remove();
-  document.getElementById("demo-more")!.remove();
 };
+void before.then((d) => d?.touring && enter.click());
 liven(friends);

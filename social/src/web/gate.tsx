@@ -1,5 +1,6 @@
 // Giriş kapısı: hesap açma, kurtarma ve kilit ekranı.
-import { useState } from "preact/hooks";
+import type { ComponentChildren } from "preact";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { Client, type Ticket } from "../client";
 import { createPhrase, deviceBox, isPhrase, lockWithPassword, normalizePhrase, openDevice, unlockWithPassword } from "../crypto";
 import { MAX_NAME } from "../state";
@@ -9,7 +10,7 @@ import { link } from "./link";
 import { applyTheme, forgetTheme } from "./look";
 import { Notice, useConfig } from "./notice";
 import { MakePhrase } from "./words";
-import { Confirm, ErrorLine, Page, PhoneSteps, useTask } from "./ui";
+import { CodeStep, Confirm, ErrorLine, Page, PhoneField, PhoneSteps, Segments, askCode, errorText, useTask } from "./ui";
 
 const STORE = "perde.key";
 export const deviceKey = () => localStorage.getItem(STORE) ?? "";
@@ -31,43 +32,128 @@ export const saveDevice = (box: string) => {
 
 export const MIN_PASSWORD = 10;
 
+/** Giriş ekranında yazılanlar; kod gelene kadar yalnızca bellekte durur. */
+interface Entry {
+  phone: string;
+  pw: string;
+}
+
 export function Gate({ onOpen }: { onOpen: (c: Client) => void }) {
-  const [view, setView] = useState<"welcome" | "phone" | "wallet" | "unlock" | "notice">(hasDeviceKey() ? "unlock" : "welcome");
+  const [view, setView] = useState<"welcome" | "phone" | "wallet" | "unlock">(hasDeviceKey() ? "unlock" : "welcome");
+  const [mode, setMode] = useState<"join" | "enter">("join");
+  const [entry, setEntry] = useState<Entry>({ phone: "", pw: "" });
+  const [anew, setAnew] = useState(false);
+  const [notice, setNotice] = useState(false);
   const phone = useConfig()?.sms !== false;
-  if (view === "notice")
-    return (
-      <main class="reading">
-        <Page title="Kurallar ve gizlilik" onBack={() => setView(hasDeviceKey() ? "unlock" : "welcome")} />
-        <Notice />
-      </main>
-    );
+  const joining = mode === "join";
+  const back = () => (setAnew(false), setView("welcome"));
+  const rules = (text: string) => <button type="button" class="link" onClick={() => (setNotice(true), scrollTo(0, 0))}>{text}</button>;
+  const terms = <>Kayıt olarak {rules("kuralları ve gizlilik bildirimini")} kabul edersin.</>;
   return (
-    <div class="gate">
-      <div class="drape" aria-hidden="true" />
-      <main class="gate-panel">
-        <p class="wordmark">Perde</p>
-        {view === "welcome" && (
-          <>
-            <h1>Perde'ye hoş geldin.</h1>
-            <p class="lead">Senin gizliliğin, bizim sunumumuz.</p>
-            {link.waiting() && <p class="note">Bir davetle geldin. Girince seni bekliyor olacak.</p>}
-            <div class="stack">
-              {phone && <button type="button" class="primary" onClick={() => setView("phone")}>Telefonla devam et</button>}
-              <button type="button" class={phone ? "" : "primary"} onClick={() => setView("wallet")}>Cüzdanla devam et</button>
-            </div>
-            <p class="meta">
-              {phone ? "Hangisiyle başlarsan başla, diğerini sonra bağlayabilirsin. " : "Cüzdanın yoksa bir dakikada burada oluşturursun. "}
-              Devam ederek <button type="button" class="link" onClick={() => setView("notice")}>kuralları ve gizlilik bildirimini</button> kabul edersin.
-            </p>
-          </>
-        )}
-        {view === "phone" && <Phone onOpen={onOpen} back={() => setView("welcome")} />}
-        {view === "wallet" && <ByWallet onOpen={onOpen} back={() => setView("welcome")} />}
-        {view === "unlock" && <Unlock onOpen={onOpen} forget={() => (wipeDevice(), applyTheme(), setView("welcome"))} />}
-      </main>
-    </div>
+    <>
+      {notice && (
+        <main class="reading">
+          <Page title="Kurallar ve gizlilik" onBack={() => setNotice(false)} />
+          <Notice />
+        </main>
+      )}
+      {/* Bildirim okunurken gizlenir ama kapanmaz: yazılanlar ve onaylanan kod kaybolmasın. */}
+      <div class="gate" hidden={notice}>
+        <div class="drape" aria-hidden="true" />
+        <main class="gate-panel">
+          <p class="wordmark">Perde</p>
+          {view === "welcome" && (
+            <>
+              <h1>Perde'ye hoş geldin.</h1>
+              <p class="lead">Senin gizliliğin, bizim sunumumuz.</p>
+              {link.waiting() && <p class="note">Bir davetle geldin. Girince seni bekliyor olacak.</p>}
+              <Segments bare legend="Kayıt ol ya da giriş yap" value={mode} options={[["join", "Kayıt ol"], ["enter", "Giriş yap"]]} onChange={setMode} />
+              {joining || !phone ? (
+                <div class="stack">
+                  {phone && <button type="button" class="primary" onClick={() => setView("phone")}>Telefonla kayıt ol</button>}
+                  <button type="button" class={phone ? "" : "primary"} onClick={() => setView("wallet")}>{joining ? "Cüzdanla kayıt ol" : "Cüzdanla giriş yap"}</button>
+                </div>
+              ) : (
+                <EnterForm start={entry} onCode={(e) => (setEntry(e), setView("phone"))} onWallet={() => setView("wallet")} onForgot={(e) => (setEntry(e), setAnew(true), setView("phone"))} />
+              )}
+              {joining ? (
+                <p class="meta">{phone ? "Hangisiyle başlarsan başla, diğerini sonra bağlayabilirsin." : "Cüzdanın yoksa bir dakikada burada oluşturursun."} {terms}</p>
+              ) : <p class="meta">{rules("Kurallar ve gizlilik bildirimi")}</p>}
+            </>
+          )}
+          {view === "phone" && <Phone entry={joining ? undefined : entry} anew={anew} terms={terms} onOpen={onOpen} back={back} />}
+          {view === "wallet" && <ByWallet joining={joining} terms={terms} onOpen={onOpen} back={back} />}
+          {view === "unlock" && <Unlock onOpen={onOpen} forget={() => (wipeDevice(), applyTheme(), setMode("enter"), setView("welcome"))} />}
+        </main>
+      </div>
+    </>
   );
 }
+
+function OwnPassword({ value, onChange, focus = false }: { value: string; onChange: (v: string) => void; focus?: boolean }) {
+  const field = useRef<HTMLInputElement>(null);
+  useEffect(() => void (focus && field.current?.focus()), []);
+  return (
+    <label>
+      Parolan
+      <input ref={field} type="password" autocomplete="current-password" required value={value} onInput={(e) => onChange(e.currentTarget.value)} />
+    </label>
+  );
+}
+
+const Forgot = ({ onConfirm, onClose }: { onConfirm: () => void; onClose: () => void }) => (
+  <Confirm
+    title="Sıfırdan başlansın mı?"
+    body="İçeriğin şifreli olduğu için parolanı biz sıfırlayamayız. Cüzdan bağladıysan vazgeçip onunla gir. Yoksa bu numarayla boş bir hesap açabilirsin; eski hesabın numaradan ayrılır."
+    action="Yeni hesap aç"
+    onConfirm={onConfirm}
+    onClose={onClose}
+  />
+);
+
+/** Telefon ve parolayla giriş. Kod onaylanınca hesap doğrudan açılır. */
+function EnterForm({ start, onCode, onWallet, onForgot }: { start: Entry; onCode: (e: Entry) => void; onWallet: () => void; onForgot: (e: Entry) => void }) {
+  const [phone, setPhone] = useState(start.phone);
+  const [pw, setPw] = useState(start.pw);
+  const [ask, setAsk] = useState(false);
+  const t = useTask();
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        void t.run(async () => {
+          await askCode(phone);
+          onCode({ phone, pw });
+        });
+      }}
+    >
+      <PhoneField value={phone} onChange={setPhone} hint="Numaranın sende olduğunu görmek için tek kullanımlık bir kod göndereceğiz." />
+      <OwnPassword value={pw} onChange={setPw} />
+      <ErrorLine text={t.error} />
+      <div class="stack">
+        <button class="primary" disabled={t.busy}>{t.busy ? "Kod gönderiliyor…" : "Giriş yap"}</button>
+        <button type="button" onClick={onWallet}>Cüzdanla giriş yap</button>
+        <button type="button" class="quiet" onClick={() => setAsk(true)}>Parolamı unuttum</button>
+      </div>
+      {ask && <Forgot onConfirm={() => onForgot({ phone, pw: "" })} onClose={() => setAsk(false)} />}
+    </form>
+  );
+}
+
+/** Aranan hesap yoksa aynı numara ya da cüzdanla kayda geçilir; baştan başlamak gerekmez. */
+const Missing = ({ title, body, action, terms, onJoin, onBack }: {
+  title: string; body: string; action: string; terms: ComponentChildren; onJoin: () => void; onBack: () => void;
+}) => (
+  <>
+    <h1>{title}</h1>
+    <p>{body}</p>
+    <div class="stack">
+      <button type="button" class="primary" onClick={onJoin}>{action}</button>
+      <button type="button" class="quiet" onClick={onBack}>Geri dön</button>
+    </div>
+    <p class="meta">{terms}</p>
+  </>
+);
 
 export function PasswordField({ value, onChange, label = "Parola belirle", hint = "Kilidi açar ve yeni cihazda girişte sorulur. Sunucu bu parolayı görmez." }: {
   value: string; onChange: (v: string) => void; label?: string; hint?: string;
@@ -81,57 +167,79 @@ export function PasswordField({ value, onChange, label = "Parola belirle", hint 
   );
 }
 
-function Phone({ onOpen, back }: { onOpen: (c: Client) => void; back: () => void }) {
+/** Cüzdanla girenin parolası yalnızca bu cihazı kilitler; başka cihazda kelimelerle girilir. */
+const DEVICE = { label: "Bu cihaz için parola", hint: "Perde'yi bu cihazda açarken sorulur. Sunucu bu parolayı görmez." };
+
+/** Telefonun yedeğini parolayla açar, hesabı getirir ve bu cihaza kaydeder. */
+async function openBackup(backup: string, pw: string): Promise<Client> {
+  const phrase = await unlockWithPassword(backup, pw).catch(() => {
+    throw new Error("Parola yanlış.");
+  });
+  const c = await Client.open(phrase);
+  saveDevice(deviceBox(backup));
+  return c;
+}
+
+/** `entry`: giriş ekranında yazılanlar; yalnızca kod bekleniyor. `anew`: parolasını unutan kişi aynı numarayla yeni hesap açıyor. */
+function Phone({ entry, anew, terms, onOpen, back }: { entry?: Entry; anew: boolean; terms: ComponentChildren; onOpen: (c: Client) => void; back: () => void }) {
   const [ticket, setTicket] = useState<Ticket>();
-  const [fresh, setFresh] = useState(false);
+  const [fresh, setFresh] = useState(anew);
+  const [error, setError] = useState("");
   if (!ticket)
-    return (
+    return entry && !anew ? (
+      <>
+        <h1>Kodu gir</h1>
+        <CodeStep
+          phone={entry.phone} action="Giriş yap" busy="Hesabın açılıyor…" onBack={back}
+          onTicket={async (x) => {
+            // Kod tek kullanımlık: parola yanlışsa ya da bağlantı koparsa yeni kod istemeden parola ekranından sürer.
+            if (x.backup) await openBackup(x.backup, entry.pw).then(onOpen, (e) => (setError(errorText(e)), setTicket(x)));
+            else setTicket(x);
+          }}
+        />
+      </>
+    ) : (
       <>
         <h1>Numaranı onayla</h1>
-        <PhoneSteps onTicket={setTicket} onBack={back} />
+        <PhoneSteps start={entry?.phone} onTicket={setTicket} onBack={back} />
       </>
     );
-  if (ticket.backup && !fresh) return <Login backup={ticket.backup} onOpen={onOpen} startOver={() => setFresh(true)} />;
+  if (ticket.backup && !fresh) return <Login backup={ticket.backup} first={error} onOpen={onOpen} startOver={() => setFresh(true)} />;
+  if (entry && !fresh)
+    return (
+      <Missing
+        title="Bu numarayla hesap yok" body="Cüzdanınla ya da başka bir numarayla kayıt olmuş olabilirsin." action="Bu numarayla kayıt ol"
+        terms={terms} onJoin={() => setFresh(true)} onBack={back}
+      />
+    );
   return <Create ticket={ticket} onOpen={onOpen} />;
 }
 
-/** Yeni cüzdan oluşturur ya da var olan kelimelerle girer. Kelimeler hesaba bağlı değilse yeni hesap açılır. */
-function ByWallet({ onOpen, back }: { onOpen: (c: Client) => void; back: () => void }) {
-  const [mode, setMode] = useState<"pick" | "new" | "have">("pick");
+/** Yeni cüzdan oluşturur ya da kelimelerle girer. Kelimeler bir hesaba bağlıysa hesap doğrudan açılır, değilse kayda geçilir. */
+function ByWallet({ joining, terms, onOpen, back }: { joining: boolean; terms: ComponentChildren; onOpen: (c: Client) => void; back: () => void }) {
+  const [step, setStep] = useState<"pick" | "new" | "have" | "missing" | "create">(joining ? "pick" : "have");
   const [words, setWords] = useState("");
-  const [found, setFound] = useState<string | null>();
   const [pw, setPw] = useState("");
   const t = useTask();
-  if (found === null) return <Create wallet={words} onOpen={onOpen} />;
-  if (found)
+  if (step === "create") return <Create wallet={words} password={pw} onOpen={onOpen} />;
+  if (step === "missing")
     return (
-      <form onSubmit={(e) => {
-        e.preventDefault();
-        void t.run(async () => {
-          const c = await Client.open(found);
-          const box = await lockWithPassword(found, pw);
-          await storeWallet(words, pw, c.keys.vault);
-          saveDevice(deviceBox(box));
-          onOpen(c);
-        });
-      }}>
-        <h1>Tekrar hoş geldin</h1>
-        <PasswordField label="Bu cihaz için parola" value={pw} onChange={setPw} />
-        <ErrorLine text={t.error} />
-        <button class="primary" disabled={t.busy}>{t.busy ? "Açılıyor…" : "Giriş yap"}</button>
-      </form>
+      <Missing
+        title="Bu cüzdana bağlı hesap yok" body="Telefonunla ya da başka bir cüzdanla kayıt olmuş olabilirsin." action="Bu cüzdanla kayıt ol"
+        terms={terms} onJoin={() => setStep("create")} onBack={() => setStep("have")}
+      />
     );
-  if (mode === "new")
+  if (step === "new")
     return (
       <>
         <h1>Cüzdanının kelimeleri</h1>
         <MakePhrase
           intro="Bu kelimeler hem cüzdanın hem girişindir. Kâğıda yaz: kaybedersen kimse geri getiremez, gören herkes paranı alabilir."
-          onDone={(p) => (setWords(p), setFound(null))} onBack={() => setMode("pick")}
+          onDone={(p) => (setWords(p), setPw(""), setStep("create"))} onBack={() => setStep("pick")}
         />
       </>
     );
-  if (mode === "have")
+  if (step === "have")
     return (
       <form onSubmit={(e) => {
         e.preventDefault();
@@ -140,78 +248,70 @@ function ByWallet({ onOpen, back }: { onOpen: (c: Client) => void; back: () => v
           const p = normalizePhrase(words);
           setWords(p);
           // Eski sürümde kelimelerle açılmış hesaplar doğrudan bu kelimelerle açılır.
-          setFound((await Client.phraseByWallet(p)) ?? ((await Client.exists(p)) ? p : null));
+          const phrase = (await Client.phraseByWallet(p)) ?? ((await Client.exists(p)) ? p : null);
+          if (!phrase) return setStep(joining ? "create" : "missing");
+          const c = await Client.open(phrase);
+          const box = await lockWithPassword(phrase, pw);
+          await storeWallet(p, pw, c.keys.vault);
+          saveDevice(deviceBox(box));
+          onOpen(c);
         });
       }}>
-        <h1>Cüzdanınla gir</h1>
+        <h1>{joining ? "Cüzdanınla kayıt ol" : "Cüzdanla giriş yap"}</h1>
         <label>
           Cüzdanının kelimeleri
           <textarea rows={3} autocomplete="off" autocapitalize="none" spellcheck={false} required value={words} onInput={(e) => setWords(e.currentTarget.value)} />
           <small>Cihazından çıkmaz. Yalnızca adresini bildiğin, güvendiğin sitede yaz.</small>
         </label>
+        <PasswordField {...DEVICE} value={pw} onChange={setPw} />
         <ErrorLine text={t.error} />
         <div class="stack">
-          <button class="primary" disabled={t.busy}>{t.busy ? "Bakılıyor…" : "Devam et"}</button>
-          <button type="button" class="quiet" onClick={() => setMode("pick")}>Geri dön</button>
+          <button class="primary" disabled={t.busy}>{t.busy ? (joining ? "Bakılıyor…" : "Hesabın açılıyor…") : joining ? "Devam et" : "Giriş yap"}</button>
+          <button type="button" class="quiet" onClick={() => (joining ? setStep("pick") : back())}>Geri dön</button>
         </div>
       </form>
     );
   return (
     <>
-      <h1>Cüzdanla devam et</h1>
+      <h1>Cüzdanla kayıt ol</h1>
       <div class="stack">
-        <button type="button" class="primary" onClick={() => setMode("new")}>Yeni cüzdan oluştur</button>
-        <button type="button" onClick={() => setMode("have")}>Cüzdanım var</button>
+        <button type="button" class="primary" onClick={() => setStep("new")}>Yeni cüzdan oluştur</button>
+        <button type="button" onClick={() => setStep("have")}>Cüzdanım var</button>
         <button type="button" class="quiet" onClick={back}>Geri dön</button>
       </div>
     </>
   );
 }
 
-function Login({ backup, onOpen, startOver }: { backup: string; onOpen: (c: Client) => void; startOver: () => void }) {
+/** Numaranın bir hesabı var. `first`: giriş ekranında yazılan parola açmadıysa nedeni. */
+function Login({ backup, first, onOpen, startOver }: { backup: string; first: string; onOpen: (c: Client) => void; startOver: () => void }) {
   const [pw, setPw] = useState("");
   const [ask, setAsk] = useState(false);
-  const t = useTask();
+  const t = useTask(first);
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
-        void t.run(async () => {
-          const phrase = await unlockWithPassword(backup, pw).catch(() => {
-            throw new Error("Parola yanlış.");
-          });
-          const c = await Client.open(phrase);
-          saveDevice(deviceBox(backup));
-          onOpen(c);
-        });
+        void t.run(async () => onOpen(await openBackup(backup, pw)));
       }}
     >
       <h1>Tekrar hoş geldin</h1>
-      <label>
-        Parolan
-        <input type="password" autocomplete="current-password" autofocus required value={pw} onInput={(e) => setPw(e.currentTarget.value)} />
-      </label>
+      {!first && <p>Bu numarayla açılmış bir hesabın var. Parolanla gir.</p>}
+      <OwnPassword focus value={pw} onChange={setPw} />
       <ErrorLine text={t.error} />
       <div class="stack">
-        <button class="primary" disabled={t.busy}>{t.busy ? "Açılıyor…" : "Giriş yap"}</button>
+        <button class="primary" disabled={t.busy}>{t.busy ? "Hesabın açılıyor…" : "Giriş yap"}</button>
         <button type="button" class="quiet" onClick={() => setAsk(true)}>Parolamı unuttum</button>
       </div>
-      {ask && (
-        <Confirm
-          title="Sıfırdan başlansın mı?"
-          body="İçeriğin şifreli olduğu için parolanı biz sıfırlayamayız. Cüzdan bağladıysan vazgeçip onunla gir. Yoksa bu numarayla boş bir hesap açabilirsin; eski hesabın numaradan ayrılır."
-          action="Yeni hesap aç"
-          onConfirm={startOver}
-          onClose={() => setAsk(false)}
-        />
-      )}
+      {ask && <Forgot onConfirm={startOver} onClose={() => setAsk(false)} />}
     </form>
   );
 }
 
-function Create({ ticket, wallet, onOpen }: { ticket?: Ticket; wallet?: string; onOpen: (c: Client) => void }) {
+/** `password`: önceki adımda seçildiyse yeniden sorulmaz. */
+function Create({ ticket, wallet, password = "", onOpen }: { ticket?: Ticket; wallet?: string; password?: string; onOpen: (c: Client) => void }) {
   const [name, setName] = useState("");
-  const [pw, setPw] = useState("");
+  const [pw, setPw] = useState(password);
   const [findable, setFindable] = useState(false);
   const t = useTask();
   return (
@@ -238,7 +338,7 @@ function Create({ ticket, wallet, onOpen }: { ticket?: Ticket; wallet?: string; 
         <input autocomplete="off" required maxLength={MAX_NAME} value={name} onInput={(e) => setName(e.currentTarget.value)} />
         <small>Takma ad olabilir. Yalnızca arkadaşların ve istek gönderdiğin kişiler görür.</small>
       </label>
-      <PasswordField value={pw} onChange={setPw} />
+      {!password && <PasswordField {...(wallet && DEVICE)} value={pw} onChange={setPw} />}
       {ticket && (
         <>
           <label class="check">
@@ -273,10 +373,7 @@ function Unlock({ onOpen, forget }: { onOpen: (c: Client) => void; forget: () =>
       }}
     >
       <h1>Perde kapalı</h1>
-      <label>
-        Parolan
-        <input type="password" autocomplete="current-password" autofocus required value={pw} onInput={(e) => setPw(e.currentTarget.value)} />
-      </label>
+      <OwnPassword focus value={pw} onChange={setPw} />
       <ErrorLine text={t.error} />
       <div class="stack">
         <button class="primary" disabled={t.busy}>{t.busy ? "Açılıyor…" : "Aç"}</button>

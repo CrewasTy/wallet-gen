@@ -7,10 +7,10 @@ import { splitLinks } from "../text";
 export const errorText = (e: unknown) =>
   e instanceof TypeError ? "Sunucuya ulaşılamadı. Bağlantını kontrol et." : e instanceof Error ? e.message : String(e);
 
-/** Aynı anda tek iş çalıştırır; hatayı yakalayıp gösterilecek metne çevirir. */
-export function useTask(): { busy: boolean; error: string; run: (fn: () => unknown) => Promise<boolean> } {
+/** Aynı anda tek iş çalıştırır; hatayı yakalayıp gösterilecek metne çevirir. `first`: önceki adımdan kalan hata. */
+export function useTask(first = ""): { busy: boolean; error: string; run: (fn: () => unknown) => Promise<boolean> } {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(first);
   const active = useRef(false);
   const run = async (fn: () => unknown) => {
     if (active.current) return false;
@@ -118,12 +118,14 @@ export function Qr({ text, label }: { text: string; label: string }) {
   return <svg class="qr" viewBox={`0 0 ${size} ${size}`} role="img" aria-label={label} shape-rendering="crispEdges"><path d={path} /></svg>;
 }
 
-/** Tek seçimlik, yan yana düğmeler. */
-export function Segments<T extends string | number>({ legend, value, options, onChange }: { legend: string; value: T; options: [T, string][]; onChange: (v: T) => void }) {
+/** Tek seçimlik, yan yana düğmeler. `bare`: başlığı yalnızca ekran okuyucu söyler. */
+export function Segments<T extends string | number>({ legend, value, options, onChange, bare = false }: {
+  legend: string; value: T; options: [T, string][]; onChange: (v: T) => void; bare?: boolean;
+}) {
   const name = useMemo(() => `s${Math.random()}`, []);
   return (
-    <fieldset>
-      <legend>{legend}</legend>
+    <fieldset aria-label={bare ? legend : undefined}>
+      {!bare && <legend>{legend}</legend>}
       <div class="segments">
         {options.map(([v, label]) => <label key={v}><input type="radio" name={name} checked={v === value} onChange={() => onChange(v)} />{label}</label>)}
       </div>
@@ -156,41 +158,89 @@ export const Days = ({ value, onChange, label, placeholder }: { value?: number; 
   </select>
 );
 
-/** Numara ve SMS kodu adımları; hem kayıtta hem numara değiştirirken kullanılır. */
-export function PhoneSteps({ onTicket, onBack }: { onTicket: (t: Ticket) => void; onBack: () => void }) {
-  const [phone, setPhone] = useState("");
+export const PhoneField = ({ value, onChange, hint }: { value: string; onChange: (v: string) => void; hint: string }) => (
+  <label>
+    Telefon numaran
+    <input type="tel" autocomplete="tel" required placeholder="+90 532 123 45 67" value={value} onInput={(e) => onChange(e.currentTarget.value)} />
+    <small>{hint}</small>
+  </label>
+);
+
+/** Bir numaraya dakikada bir kod gider. Geri dönüp yeniden devam eden, az önce gelen koduyla sürer. */
+let sent = { phone: "", at: 0 };
+export async function askCode(phone: string, again = false) {
+  if (!again && sent.phone === phone && Date.now() - sent.at < 60_000) return;
+  await Client.requestCode(phone);
+  sent = { phone, at: Date.now() };
+}
+
+/** Telefona gelen kod. Altı hane dolunca kendiliğinden onaylanır. */
+export function CodeStep({ phone, action = "Kodu onayla", busy = "Onaylanıyor…", onTicket, onBack }: {
+  phone: string; action?: string; busy?: string; onTicket: (t: Ticket) => unknown; onBack: () => void;
+}) {
   const [code, setCode] = useState("");
-  const [sent, setSent] = useState(false);
+  const [again, setAgain] = useState("");
+  const field = useRef<HTMLInputElement>(null);
   const t = useTask();
+  useEffect(() => field.current?.focus(), []);
+  const confirm = (v: string) => t.run(async () => {
+    setAgain("");
+    const ticket = await Client.confirmCode(phone, v);
+    sent.phone = "";
+    await onTicket(ticket);
+  });
+  const resend = () => t.run(async () => {
+    setAgain("Yeni kod gönderiliyor…");
+    await askCode(phone, true).catch((e) => (setAgain(""), Promise.reject(e)));
+    setAgain("Yeni kod gönderildi.");
+    setCode("");
+    field.current?.focus();
+  });
+  return (
+    <form onSubmit={(e) => (e.preventDefault(), void confirm(code))}>
+      <label>
+        {phone} numarasına gelen kod
+        <input
+          ref={field} class="code" inputMode="numeric" autocomplete="one-time-code" required minLength={6} value={code}
+          onInput={(e) => {
+            const v = (e.currentTarget.value = e.currentTarget.value.replace(/\D/g, "").slice(0, 6));
+            setCode(v);
+            if (v.length === 6) void confirm(v);
+          }}
+        />
+      </label>
+      {again && <p class="note" role="status">{again}</p>}
+      <ErrorLine text={t.error} />
+      <div class="stack">
+        <button class="primary" disabled={t.busy}>{t.busy && !again ? busy : action}</button>
+        <button type="button" class="quiet" disabled={t.busy} onClick={resend}>Yeni kod gönder</button>
+        <button type="button" class="quiet" onClick={onBack}>Numarayı düzelt</button>
+      </div>
+    </form>
+  );
+}
+
+/** Numara ve SMS kodu adımları; hem kayıtta hem numara değiştirirken kullanılır. */
+export function PhoneSteps({ start = "", onTicket, onBack }: { start?: string; onTicket: (t: Ticket) => void; onBack: () => void }) {
+  const [phone, setPhone] = useState(start);
+  const [waiting, setWaiting] = useState(false);
+  const t = useTask();
+  if (waiting) return <CodeStep phone={phone} onTicket={onTicket} onBack={() => setWaiting(false)} />;
   return (
     <form
       onSubmit={(e) => {
         e.preventDefault();
         void t.run(async () => {
-          if (sent) return onTicket(await Client.confirmCode(phone, code));
-          await Client.requestCode(phone);
-          setSent(true);
+          await askCode(phone);
+          setWaiting(true);
         });
       }}
     >
-      {!sent && (
-        <label>
-          Telefon numaran
-          <input type="tel" autocomplete="tel" required placeholder="+90 532 123 45 67" value={phone} onInput={(e) => setPhone(e.currentTarget.value)} />
-          <small>Tek kullanımlık bir kod göndereceğiz. Sunucuda numaranın kendisi değil, özeti saklanır.</small>
-        </label>
-      )}
-      {sent && (
-        <label>
-          {phone} numarasına gelen kod
-          <input key="code" inputMode="numeric" autocomplete="one-time-code" required maxLength={6} autofocus value={code} onInput={(e) => setCode(e.currentTarget.value)} />
-        </label>
-      )}
+      <PhoneField value={phone} onChange={setPhone} hint="Tek kullanımlık bir kod göndereceğiz. Sunucuda numaranın kendisi değil, özeti saklanır." />
       <ErrorLine text={t.error} />
       <div class="stack">
-        <button class="primary" disabled={t.busy}>{sent ? "Kodu onayla" : "Kod gönder"}</button>
-        {sent && <button type="button" class="quiet" onClick={() => (setSent(false), setCode(""))}>Numarayı düzelt ya da yeni kod iste</button>}
-        {!sent && <button type="button" class="quiet" onClick={onBack}>Geri dön</button>}
+        <button class="primary" disabled={t.busy}>{t.busy ? "Gönderiliyor…" : "Kod gönder"}</button>
+        <button type="button" class="quiet" onClick={onBack}>Geri dön</button>
       </div>
     </form>
   );

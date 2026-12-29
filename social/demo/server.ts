@@ -1,7 +1,9 @@
 // Önizleme için sunucunun bellek içi taklidi. Uygulama kodu aynen çalışır, yalnızca `fetch` buraya gelir.
+// Örneklerin dışında açılan hesapların kaydı tarayıcıda da tutulur; sayfa yenilenince giriş yapılabilir.
 import type { ServerView } from "../src/client";
 import type { Config } from "../src/config";
 import { b64, newId, sha256, unb64, utf8 } from "../src/crypto";
+import { save, saved } from "./keep";
 import { DEMO_NETS, demoNode } from "./nodes";
 
 interface Box {
@@ -11,11 +13,44 @@ interface Box {
   inbox: { id: number; d: string }[];
 }
 const boxes = new Map<string, Box>();
-const blobs = new Map<string, Uint8Array>();
+const blobs = new Map<string, { d: Uint8Array; exp: number }>();
+/** Anahtarı numaranın özetidir. */
 const phones = new Map<string, { mb: string; backup: string; card: unknown }>();
 const tickets = new Map<string, string>();
 const lockers = new Map<string, Uint8Array>();
-let seq = 0;
+let seq = Date.now();
+
+const shelves = { box: boxes, blob: blobs, phone: phones, locker: lockers } as Record<string, Map<string, unknown>>;
+const hashOf = (phone: string) => b64(sha256(utf8(phone)));
+const expiry = (h: Headers) => Date.now() + Number(h.get("x-days")) * 86_400_000;
+/** Örnek hesapların kutuları. Örnekler kurulurken boştur ve hiçbir şey saklanmaz. */
+let samples: Set<string> | undefined;
+
+/** Kaydın son hâlini tarayıcıya yazar. */
+function keep(shelf: "box" | "blob" | "phone" | "locker", id: string, owner = "") {
+  if (samples && !samples.has(owner)) void save(`${shelf}.${id}`, shelves[shelf]!.get(id)).catch(() => {});
+}
+
+/** Örnekler kurulunca çağrılır: bu tarayıcıda açılmış hesapları getirir, bundan sonrakileri de saklar. Saklanamıyorsa false döner. */
+export async function remember(): Promise<boolean> {
+  samples = new Set(boxes.keys());
+  const old = await saved().catch(() => null);
+  for (const [key, v] of old ?? []) {
+    const [shelf = "", id = ""] = key.split(".");
+    const { exp = Infinity } = v as { exp?: number };
+    if (exp < Date.now()) void save(key).catch(() => {});
+    else if (!shelves[shelf]?.has(id)) shelves[shelf]?.set(id, v);
+  }
+  return !!old;
+}
+
+function unbind(mb: string) {
+  for (const [hash, v] of phones) {
+    if (v.mb !== mb) continue;
+    phones.delete(hash);
+    keep("phone", hash, mb);
+  }
+}
 
 const ok = (v: unknown = { ok: true }) => Response.json(v);
 const fail = (status: number, error: string) => Response.json({ error }, { status });
@@ -33,6 +68,7 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
   switch (route) {
     case "PUT /api/mailbox":
       boxes.set(mb, { version: 0, inbox: [], ...box, key: unb64(JSON.parse(text()).key) });
+      keep("box", mb, mb);
       return ok();
     case "GET /api/key/:id": {
       const to = boxes.get(id);
@@ -43,7 +79,7 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       return box ? ok({
         day: Math.floor(Date.now() / 86_400_000), vault: { size: box.vault!.length, sample: b64(box.vault!.slice(0, 48)) },
         inbox: { count: box.inbox.length, size: box.inbox.reduce((n, e) => n + unb64(e.d).length, 0) },
-        phone: mine ? { hash: b64(sha256(utf8(mine[0]))), listed: !!mine[1].card } : null, devices: 0,
+        phone: mine ? { hash: mine[0], listed: !!mine[1].card } : null, devices: 0,
       } satisfies ServerView) : fail(404, "Hesap bulunamadı.");
     }
     case "GET /api/vault":
@@ -52,35 +88,44 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       if (!box) return fail(404, "Hesap bulunamadı.");
       if (Number(h.get("x-base")) !== box.version) return fail(409, "Kasa değişti.");
       box.vault = body as Uint8Array;
-      return ok({ version: ++box.version });
+      box.version++;
+      keep("box", mb, mb);
+      return ok({ version: box.version });
     case "GET /api/inbox":
       return box ? ok({ version: box.version, items: box.inbox, more: false }) : fail(404, "Hesap bulunamadı.");
     case "POST /api/ack": {
       const ids = JSON.parse(text()) as number[];
       if (box) box.inbox = box.inbox.filter((e) => !ids.includes(e.id));
+      keep("box", mb, mb);
       return ok();
     }
     case "POST /api/send/:id": {
       const to = boxes.get(id);
       if (!to) return fail(404, "Alıcı bulunamadı.");
       to.inbox.push({ id: ++seq, d: b64(body as Uint8Array) });
+      keep("box", id, id);
       return ok();
     }
     case "POST /api/blob": {
       const blob = newId();
-      blobs.set(blob, body as Uint8Array);
+      blobs.set(blob, { d: body as Uint8Array, exp: expiry(h) });
+      keep("blob", blob);
       return ok({ id: blob });
     }
     case "GET /api/blob/:id":
-      return blobs.has(id) ? new Response(blobs.get(id) as BodyInit) : fail(404, "Görsel artık yok.");
+      return blobs.has(id) ? new Response(blobs.get(id)!.d as BodyInit) : fail(404, "Görsel artık yok.");
     case "DELETE /api/blob/:id":
       blobs.delete(id);
+      keep("blob", id);
       return ok();
     case "PUT /api/blob/:id":
+      if (blobs.has(id)) blobs.get(id)!.exp = expiry(h);
+      keep("blob", id);
       return ok();
     case "DELETE /api/account":
       boxes.delete(mb);
-      for (const [p, v] of phones) if (v.mb === mb) phones.delete(p);
+      keep("box", mb, mb);
+      unbind(mb);
       return ok();
     case "POST /api/phone/start":
       return ok();
@@ -88,33 +133,42 @@ export async function demoFetch(input: RequestInfo | URL, init: RequestInit = {}
       const { phone, code } = JSON.parse(text());
       if (code !== "123456") return fail(400, "Kod yanlış. Önizlemede kod 123456.");
       const ticket = newId();
-      tickets.set(ticket, phone);
-      return ok({ ticket, backup: phones.get(phone)?.backup ?? null });
+      tickets.set(ticket, hashOf(phone));
+      return ok({ ticket, backup: phones.get(hashOf(phone))?.backup ?? null });
     }
     case "PUT /api/phone": {
       const { ticket, backup } = JSON.parse(text());
-      for (const [p, v] of phones) if (v.mb === mb) phones.delete(p);
-      phones.set(tickets.get(ticket) ?? "", { mb, backup, card: null });
+      const hash = tickets.get(ticket);
+      if (!hash) return fail(403, "Telefon onayının süresi doldu. Numaranı yeniden onayla.");
+      unbind(mb);
+      phones.set(hash, { mb, backup, card: null });
+      keep("phone", hash, mb);
       return ok();
     }
     case "PUT /api/phone/backup":
     case "PUT /api/phone/card":
-      for (const v of phones.values()) if (v.mb === mb) Object.assign(v, JSON.parse(text()));
+      for (const [hash, v] of phones) {
+        if (v.mb !== mb) continue;
+        Object.assign(v, JSON.parse(text()));
+        keep("phone", hash, mb);
+      }
       return ok();
     case "POST /api/phone/find": {
-      const card = phones.get(JSON.parse(text()).phone)?.card;
+      const card = phones.get(hashOf(JSON.parse(text()).phone))?.card;
       return card ? ok({ card }) : fail(404, "Bu numarayla bulunabilen biri yok.");
     }
     case "DELETE /api/phone":
-      for (const [p, v] of phones) if (v.mb === mb) phones.delete(p);
+      unbind(mb);
       return ok();
     case "GET /api/locker":
       return lockers.has(mb) ? new Response(lockers.get(mb) as BodyInit) : fail(404, "Bu cüzdana bağlı hesap yok.");
     case "PUT /api/locker":
       lockers.set(mb, body as Uint8Array);
+      keep("locker", mb);
       return ok();
     case "DELETE /api/locker":
       lockers.delete(mb);
+      keep("locker", mb);
       return ok();
     case "GET /api/config":
       return ok({ sms: true, nets: DEMO_NETS, cryptoFees: false, push: "", operator: "Perde önizlemesi", contact: "" } satisfies Config);

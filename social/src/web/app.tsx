@@ -57,6 +57,9 @@ function App({ initial = null }: { initial?: Client | null }) {
     };
   }, []);
 
+  // Giriş ekranı kaydırılmışsa hesap ortasından değil başından açılsın.
+  useLayoutEffect(() => scrollTo(0, 0), [client]);
+
   const lock = () => {
     client?.close();
     setClient(null);

@@ -23,6 +23,8 @@ bun run typecheck
 bun run demo     # örnek verilerle, sunucusuz önizleme: demo/dist/index.html
 ```
 
+Önizlemede örnekler her yenilemede baştan kurulur; orada açtığın hesap yalnızca o tarayıcıda saklanır.
+
 Tek başına denemek için iki ayrı tarayıcı profili aç, birinin davet bağlantısını diğerinde kullan.
 
 Daha önce çalıştırdığın bir deneme sürümü varsa `perde.sqlite` dosyasını sil; eski sürümün veritabanı açılmaz.
@@ -83,7 +85,7 @@ Yeni bir sunucuya taşınırken de aynı üç komut yeterlidir; `.env` dosyasın
 
 ## İçinde ne var
 
-**Giriş.** Telefon (SMS kodu ve parola) ya da cüzdan kelimeleri (12 veya 15). Ayarlardan ikisi de bağlanır; son giriş yöntemi kaldırılamaz.
+**Kayıt ve giriş.** İlk ekranda **Kayıt ol** ve **Giriş yap** yan yanadır; ikisi de telefonla (SMS kodu ve parola) ya da cüzdan kelimeleriyle (12 veya 15) olur. Giriş yapınca hesap doğrudan açılır. O numaraya ya da cüzdana bağlı hesap yoksa aynı yerden kayda geçilir. Ayarlardan iki yöntem de bağlanır; son giriş yöntemi kaldırılamaz.
 
 **Paylaşım ve mesaj.** Yazı ve fotoğraf; tüm arkadaşlara, seçilen bir çembere ya da bir gruba. Silinme süresini paylaşan seçer: 1 saatten 1 yıla ya da silene kadar. Arkadaş paylaşımlarında beğeni ve yanıtları yalnızca paylaşan görür.
 

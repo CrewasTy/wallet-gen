@@ -1,5 +1,5 @@
 // Uygulaması değiştirilmiş, kötü niyetli bir arkadaş ya da grup üyesi ne yollarsa yollasın hesap çalışmaya devam eder.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
 import { type Message, b64, createPhrase, deriveKeys, newId, random } from "../src/crypto";
 import { exportData } from "../src/export";
 import * as G from "../src/groups";
@@ -8,6 +8,8 @@ import * as S from "../src/state";
 import { priceText } from "../src/wallet";
 import { settle, texts, world } from "./world";
 
+// Binlerce mesajla denenir; yavaş ya da meşgul bilgisayarda varsayılan 5 saniye yetmeyebilir.
+setDefaultTimeout(30_000);
 const { srv, user, befriend, forge } = await world();
 afterAll(() => srv.stop());
 
